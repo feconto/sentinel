@@ -1,5 +1,6 @@
-import { Body, Controller, HttpCode, Post } from '@nestjs/common';
+import { Body, Controller, HttpCode, Post, UseGuards } from '@nestjs/common';
 import { AuthService, TokenPair } from './auth.service';
+import { LoginRateLimitGuard } from './login-rate-limit.guard';
 import { LoginDto } from './dto/login.dto';
 import { RefreshDto } from './dto/refresh.dto';
 
@@ -9,6 +10,7 @@ export class AuthController {
 
   @Post('login')
   @HttpCode(200)
+  @UseGuards(LoginRateLimitGuard)
   login(@Body() dto: LoginDto): Promise<TokenPair> {
     return this.auth.login(dto.email, dto.password);
   }
