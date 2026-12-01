@@ -1,0 +1,179 @@
+import { createHash } from 'node:crypto';
+import {
+  ConflictException,
+  Injectable,
+  Logger,
+  NotFoundException,
+  OnApplicationShutdown,
+  UnprocessableEntityException,
+} from '@nestjs/common';
+import { Prisma } from '@prisma/client';
+import { PrismaService } from '../../infra/prisma/prisma.service';
+import { Page } from '../../common/pagination';
+import { AuditSink } from '../audit/audit.service';
+import type { AccessClaims } from '../auth/token.service';
+import { ProjectsService } from '../projects/projects.service';
+import { PassiveHttpEngine } from '../scanner-engines/passive-http.engine';
+import { ScopeViolation } from '../scanner-engines/pinned-http';
+import { NormalizedFinding } from '../scanner-engines/scanner-engine';
+
+export const AVAILABLE_PROFILES = ['passive'] as const;
+const SCAN_TIMEOUT_MS = 15_000;
+const MAX_CONCURRENT = 2;
+
+export function fingerprintOf(engine: string, assetId: string, f: NormalizedFinding): string {
+  const ep = new URL(f.endpoint);
+  const key = [engine, f.ruleId, assetId, `${ep.host}${ep.pathname}`.toLowerCase(), f.parameter ?? ''].join('|');
+  return createHash('sha256').update(key).digest('hex');
+}
+
+interface Ctx {
+  user: AccessClaims;
+  ip?: string;
+}
+
+/**
+ * MVP: ejecuta en el mismo proceso de la API, con un tope de concurrencia.
+ * Siguiente paso (Fase 3): mover a BullMQ + sentinel-worker sin cambiar este contrato.
+ */
+@Injectable()
+export class ScansService implements OnApplicationShutdown {
+  private readonly log = new Logger('Scans');
+  private running = 0;
+  private readonly controllers = new Map<string, AbortController>();
+
+  constructor(
+    private readonly db: PrismaService,
+    private readonly projects: ProjectsService,
+    private readonly audit: AuditSink,
+    private readonly passive: PassiveHttpEngine,
+  ) {}
+
+  async start(ctx: Ctx, projectId: string, url: string, profile: string) {
+    if (!(AVAILABLE_PROFILES as readonly string[]).includes(profile)) {
+      throw new UnprocessableEntityException({ code: 'profile_not_available', message: `profile "${profile}" not implemented yet` });
+    }
+    if (this.running >= MAX_CONCURRENT) {
+      throw new UnprocessableEntityException({ code: 'busy', message: 'too many scans running, try again later' });
+    }
+    // Registra el activo si es nuevo: pasa por el validador de alcance completo.
+    let asset;
+    try {
+      asset = await this.projects.addAsset(ctx, projectId, { baseUrl: url });
+    } catch (e) {
+      if (!(e instanceof ConflictException)) throw e;
+      const u = new URL(url);
+      const baseUrl = `${u.protocol}//${u.host}${u.pathname}`.toLowerCase();
+      asset = await this.db.projectAsset.findFirstOrThrow({ where: { projectId, baseUrl } });
+    }
+
+    const scan = await this.db.scan.create({
+      data: {
+        projectId,
+        assetId: asset.id,
+        profile,
+        requestedById: ctx.user.sub,
+        engines: [{ id: this.passive.id, version: this.passive.version }],
+      },
+    });
+    await this.audit.record({
+      actorId: ctx.user.sub, action: 'scan.create', entity: 'scan', entityId: scan.id, ip: ctx.ip,
+      metadata: { projectId, assetId: asset.id, profile },
+    });
+    this.running += 1;
+    setImmediate(() => {
+      void this.execute(scan.id, projectId, asset.id, asset.baseUrl).finally(() => {
+        this.running -= 1;
+      });
+    });
+    return scan;
+  }
+
+  private async execute(scanId: string, projectId: string, assetId: string, targetUrl: string): Promise<void> {
+    const ac = new AbortController();
+    this.controllers.set(scanId, ac);
+    const timer = setTimeout(() => ac.abort(), SCAN_TIMEOUT_MS * 2);
+    try {
+      await this.db.scan.update({ where: { id: scanId }, data: { status: 'running', startedAt: new Date() } });
+      const project = await this.db.project.findUniqueOrThrow({ where: { id: projectId }, include: { scopes: true } });
+      if (project.status !== 'active' || project.deletedAt) throw new Error('project is not active');
+      const excluded = Array.isArray(project.excludedPaths) ? (project.excludedPaths as string[]) : [];
+      const policies = project.scopes.map((s) => ({
+        allowedHostPatterns: [s.hostPattern], allowPrivate: s.allowPrivate, excludedPaths: excluded,
+      }));
+
+      const result = await this.passive.run({ scanId, targetUrl, policies, timeoutMs: SCAN_TIMEOUT_MS }, ac.signal);
+      const rows = new Map<string, Prisma.FindingCreateManyInput>();
+      for (const f of result.findings) {
+        const fp = fingerprintOf(result.engine, assetId, f);
+        rows.set(fp, {
+          scanId, assetId, fingerprint: fp, engine: result.engine, ruleId: f.ruleId, title: f.title,
+          description: f.description, severity: f.severity, cwe: f.cwe ?? null, owasp: f.owasp ?? null,
+          endpoint: f.endpoint, parameter: f.parameter ?? null, evidence: f.evidence as Prisma.InputJsonValue,
+          remediation: f.remediation ?? null,
+        });
+      }
+      await this.db.finding.createMany({ data: [...rows.values()], skipDuplicates: true });
+      const bySeverity: Record<string, number> = {};
+      for (const r of rows.values()) bySeverity[r.severity] = (bySeverity[r.severity] ?? 0) + 1;
+      await this.db.scan.update({
+        where: { id: scanId },
+        data: {
+          status: 'completed', finishedAt: new Date(),
+          summary: { total: rows.size, bySeverity, coverage: result.coverage } as Prisma.InputJsonValue,
+        },
+      });
+    } catch (e) {
+      const msg = e instanceof ScopeViolation ? `scope violation: ${e.reason}` : ac.signal.aborted ? 'timeout' : safeError(e);
+      this.log.warn(`scan ${scanId} failed: ${msg}`);
+      await this.db.scan.update({ where: { id: scanId }, data: { status: 'failed', finishedAt: new Date(), error: msg } });
+    } finally {
+      clearTimeout(timer);
+      this.controllers.delete(scanId);
+    }
+  }
+
+  async list(ctx: Ctx, projectId: string, page: number, pageSize: number): Promise<Page<unknown>> {
+    await this.projects.get(ctx, projectId);
+    const where = { projectId };
+    const [items, total] = await this.db.$transaction([
+      this.db.scan.findMany({
+        where, skip: (page - 1) * pageSize, take: pageSize, orderBy: { createdAt: 'desc' },
+        include: { asset: { select: { baseUrl: true } } },
+      }),
+      this.db.scan.count({ where }),
+    ]);
+    return { items, total, page, pageSize };
+  }
+
+  async get(ctx: Ctx, scanId: string) {
+    const scan = await this.db.scan.findFirst({
+      where: { id: scanId, project: { organizationId: ctx.user.org, deletedAt: null } },
+      include: { asset: { select: { baseUrl: true } }, project: { select: { id: true, name: true } } },
+    });
+    if (!scan) throw new NotFoundException('scan not found');
+    return scan;
+  }
+
+  async findings(ctx: Ctx, scanId: string, page: number, pageSize: number) {
+    await this.get(ctx, scanId);
+    const where = { scanId };
+    const [items, total] = await this.db.$transaction([
+      this.db.finding.findMany({ where, skip: (page - 1) * pageSize, take: pageSize, orderBy: [{ severity: 'desc' }, { ruleId: 'asc' }] }),
+      this.db.finding.count({ where }),
+    ]);
+    return { items, total, page, pageSize };
+  }
+
+  onApplicationShutdown(): void {
+    for (const ac of this.controllers.values()) ac.abort();
+  }
+}
+
+/** Mensaje corto sin detalles internos. */
+function safeError(e: unknown): string {
+  const code = (e as { code?: string })?.code;
+  if (code) return `network error: ${code}`;
+  const m = (e as Error)?.message ?? 'unknown error';
+  return m.slice(0, 200);
+}

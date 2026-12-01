@@ -8,5 +8,6 @@ import { ProjectsService } from './projects.service';
   imports: [AuthModule],
   controllers: [ProjectsController],
   providers: [ProjectsService, { provide: ProjectsRepo, useClass: PrismaProjectsRepo }],
+  exports: [ProjectsService],
 })
 export class ProjectsModule {}

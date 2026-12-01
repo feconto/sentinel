@@ -9,6 +9,13 @@ async function bootstrap(): Promise<void> {
   app.setGlobalPrefix('api/v1', { exclude: ['health'] });
   app.useGlobalPipes(new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }));
   app.enableShutdownHooks();
+  // Solo el dashboard local. Token en cabecera Authorization, sin cookies.
+  app.enableCors({
+    origin: (process.env.WEB_ORIGINS ?? 'http://127.0.0.1:3000,http://localhost:3000').split(',').map((s) => s.trim()),
+    methods: ['GET', 'POST', 'PATCH', 'DELETE'],
+    allowedHeaders: ['Authorization', 'Content-Type'],
+    credentials: false,
+  });
   const doc = SwaggerModule.createDocument(
     app,
     new DocumentBuilder().setTitle('SENTINEL AI API').setVersion('0.1.0').addBearerAuth().build(),

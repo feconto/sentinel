@@ -64,6 +64,7 @@ services:
       JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?set in .env}
       JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?set in .env}
       CREDENTIAL_ENCRYPTION_KEY: ${CREDENTIAL_ENCRYPTION_KEY:?set in .env}
+      WEB_ORIGINS: http://127.0.0.1:3000,http://localhost:3000
     depends_on:
       sentinel-postgres: { condition: service_healthy }
     networks: [app-net]
@@ -111,6 +112,16 @@ services:
     logging:
       driver: json-file
       options: { max-size: "10m", max-file: "3" }
+
+  # Objetivo de laboratorio propio para probar escaneos sin tocar sitios externos.
+  # Registrar en el proyecto con scope "sentinel-lab-target" y allowPrivate=true.
+  sentinel-lab-target:
+    image: nginx:1.27-alpine
+    profiles: ["lab"]
+    networks: [app-net]
+    restart: unless-stopped
+    mem_limit: 64m
+    security_opt: ["no-new-privileges:true"]
 
 networks:
   app-net:
