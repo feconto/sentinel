@@ -1,0 +1,9 @@
+**/node_modules
+**/.next
+**/dist
+**/tsconfig.tsbuildinfo
+.git
+.env
+.env.*
+logs
+evidence

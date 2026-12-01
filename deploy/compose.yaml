@@ -51,6 +51,67 @@ services:
       driver: json-file
       options: { max-size: "10m", max-file: "3" }
 
+  sentinel-migrate:
+    image: sentinel-api:dev
+    profiles: ["core"]
+    build:
+      context: ..
+      dockerfile: deploy/api.Dockerfile
+    command: ["npx", "prisma", "migrate", "deploy"]
+    environment: &api-env
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@sentinel-postgres:5432/${POSTGRES_DB}
+      REDIS_URL: redis://sentinel-redis:6379
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?set in .env}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?set in .env}
+      CREDENTIAL_ENCRYPTION_KEY: ${CREDENTIAL_ENCRYPTION_KEY:?set in .env}
+    depends_on:
+      sentinel-postgres: { condition: service_healthy }
+    networks: [app-net]
+    restart: "no"
+    mem_limit: 384m
+    security_opt: ["no-new-privileges:true"]
+
+  sentinel-api:
+    image: sentinel-api:dev
+    profiles: ["core"]
+    environment: *api-env
+    ports:
+      - "127.0.0.1:4000:4000"
+    depends_on:
+      sentinel-migrate: { condition: service_completed_successfully }
+      sentinel-redis: { condition: service_healthy }
+    networks: [app-net]
+    restart: unless-stopped
+    stop_grace_period: 30s
+    mem_limit: 384m
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  sentinel-web:
+    image: sentinel-web:dev
+    profiles: ["core"]
+    build:
+      context: ..
+      dockerfile: deploy/web.Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: http://127.0.0.1:4000
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      sentinel-api: { condition: service_healthy }
+    networks: [app-net]
+    restart: unless-stopped
+    stop_grace_period: 15s
+    mem_limit: 256m
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
 networks:
   app-net:
     driver: bridge
