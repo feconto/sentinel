@@ -126,10 +126,48 @@ services:
     mem_limit: 64m
     security_opt: ["no-new-privileges:true"]
 
+  # DVWA (Damn Vulnerable Web Application): app vulnerable A PROPOSITO para el laboratorio.
+  # Solo en 127.0.0.1:4280 y en app-net. Credenciales por defecto del proyecto DVWA: admin / password.
+  # En SENTINEL: scope "sentinel-dvwa" con allowPrivate=true, URL http://sentinel-dvwa/
+  sentinel-dvwa:
+    image: ghcr.io/digininja/dvwa:latest
+    profiles: ["lab"]
+    environment:
+      DB_SERVER: sentinel-dvwa-db
+    depends_on:
+      sentinel-dvwa-db: { condition: service_healthy }
+    ports:
+      - "127.0.0.1:4280:80"
+    networks: [app-net, dvwa-net]
+    restart: unless-stopped
+    mem_limit: 256m
+
+  sentinel-dvwa-db:
+    image: mariadb:10
+    profiles: ["lab"]
+    environment:
+      MYSQL_ROOT_PASSWORD: dvwa
+      MYSQL_DATABASE: dvwa
+      MYSQL_USER: dvwa
+      MYSQL_PASSWORD: p@ssw0rd
+    volumes:
+      - dvwadata:/var/lib/mysql
+    networks: [dvwa-net]
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+    mem_limit: 256m
+
 networks:
+  dvwa-net:
+    internal: true
   app-net:
     driver: bridge
 
 volumes:
   pgdata:
   redisdata:
+  dvwadata:
