@@ -3,6 +3,13 @@
 # Credenciales por defecto del proyecto DVWA: admin / password.
 # Desde SENTINEL se escanea como un objetivo externo: http://host.docker.internal:4280/
 # (scope "host.docker.internal" con allowPrivate=true).
+#
+# NOTA sobre el nivel de seguridad: DVWA guarda 'security' (low/medium/high/impossible)
+# como una cookie propia del NAVEGADOR, no ligada a la cuenta. Cada sesion nueva que inicia
+# el escaner (su propia cookie, separada de la del usuario) empieza en 'impossible', el
+# unico nivel que de verdad valida todo. Para que el escaner vea fallos reales de inyeccion,
+# hay que fijar el nivel DENTRO de la misma sesion que usa el escaneo. Ver labs/dvwa/set-security.ps1
+# y labs/dvwa/scan-with-login.ps1 (que puede extenderse para fijarla tras el login).
 name: dvwa-lab
 
 services:
