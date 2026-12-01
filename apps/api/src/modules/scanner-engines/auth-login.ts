@@ -166,11 +166,18 @@ export async function attemptLogin(
 
     // DVWA (y sitios similares) responden 302 al login tanto si la clave es correcta como si no,
     // y la propia pagina de login puede volver a mostrar el formulario sin importar la sesion.
-    // La unica prueba real de exito es visitar la pagina objetivo (checkUrl) y ver si sigue
-    // pidiendo login.
-    const confirm = await http({ url: checkUrl, headers: jar.apply() });
+    // La unica prueba real de exito es visitar la pagina objetivo (checkUrl): un cuerpo con
+    // formulario de login es fallo, y una redireccion (3xx) de vuelta al login tambien lo es
+    // (un cuerpo 3xx suele venir vacio, y un vacio NUNCA debe leerse como "sin formulario = ok").
+    let confirm = await http({ url: checkUrl, headers: jar.apply() });
     jar.absorb(confirm);
-    if (!looksLoggedOut(confirm.body)) {
+    if (confirm.status >= 300 && confirm.status < 400 && confirm.headers.location) {
+      const next = new URL(confirm.headers.location, checkUrl).toString();
+      if (next === loginUrl || next.includes('login')) continue; // redirigio de vuelta al login: fallo
+      confirm = await http({ url: next, headers: jar.apply() });
+      jar.absorb(confirm);
+    }
+    if (confirm.status < 400 && !looksLoggedOut(confirm.body)) {
       return { ok: true, username: cred.username, jar, loginPageStatus: confirm.status };
     }
   }

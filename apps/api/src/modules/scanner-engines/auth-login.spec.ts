@@ -78,9 +78,11 @@ function dvwaLikeHttp(correct: { user: string; pass: string }): HttpClient {
       return { url: req.url, status: 302, headers: { location: 'index.php' }, body: '' };
     }
     if (req.url.includes('index.php')) {
+      // DVWA real: sin sesion valida, index.php REDIRIGE (302) a login.php con cuerpo vacio,
+      // no muestra el formulario directamente. Un cuerpo vacio nunca debe leerse como exito.
       return session === 'authenticated'
         ? { url: req.url, status: 200, headers: {}, body: '<p>Welcome <a href="logout.php">Logout</a></p>' }
-        : { url: req.url, status: 200, headers: {}, body: '<form action="login.php" method="post"><input name="username"><input type="password" name="password"></form>' };
+        : { url: req.url, status: 302, headers: { location: 'login.php' }, body: '' };
     }
     throw new Error(`unexpected ${req.url}`);
   };
@@ -107,6 +109,25 @@ describe('attemptLogin', () => {
     const r = await attemptLogin(http, 'http://x/login.php', [{ username: 'admin', password: 'nope' }], 'http://x/index.php');
     expect(r.ok).toBe(false);
     expect(r.reason).toBe('all_credentials_failed');
+  });
+
+  it('never treats an empty 302-back-to-login body as success (DVWA session rejection)', async () => {
+    const http = dvwaLikeHttp({ user: 'admin', pass: 'password' });
+    // 3 intentos, los dos primeros equivocados: reproduce el caso real donde una sesion
+    // previa rechazada deja index.php respondiendo 302 vacio incluso para el intento bueno,
+    // si el jar de ese intento no quedo realmente autenticado en el servidor.
+    const r = await attemptLogin(
+      http,
+      'http://x/login.php',
+      [
+        { username: 'admin', password: 'wrong1' },
+        { username: 'admin', password: 'wrong2' },
+        { username: 'admin', password: 'password' },
+      ],
+      'http://x/index.php',
+    );
+    expect(r.ok).toBe(true);
+    expect(r.username).toBe('admin');
   });
 
   it('reports no_form when the page has no login form', async () => {
