@@ -1,0 +1,45 @@
+# DVWA: aplicacion vulnerable A PROPOSITO, separada de SENTINEL (otro proyecto Docker, otra red).
+# Solo para pruebas locales. Escucha solo en 127.0.0.1:4280.
+# Credenciales por defecto del proyecto DVWA: admin / password.
+# Desde SENTINEL se escanea como un objetivo externo: http://host.docker.internal:4280/
+# (scope "host.docker.internal" con allowPrivate=true).
+name: dvwa-lab
+
+services:
+  dvwa:
+    image: ghcr.io/digininja/dvwa:latest
+    environment:
+      DB_SERVER: db
+    depends_on:
+      db: { condition: service_healthy }
+    ports:
+      - "127.0.0.1:4280:80"
+    networks: [web, internal]
+    restart: unless-stopped
+    mem_limit: 256m
+
+  db:
+    image: mariadb:10
+    environment:
+      MYSQL_ROOT_PASSWORD: dvwa
+      MYSQL_DATABASE: dvwa
+      MYSQL_USER: dvwa
+      MYSQL_PASSWORD: p@ssw0rd
+    volumes:
+      - dvwa-db:/var/lib/mysql
+    networks: [internal]
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+    mem_limit: 256m
+
+networks:
+  web: {}
+  internal:
+    internal: true
+
+volumes:
+  dvwa-db:
