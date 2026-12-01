@@ -1,0 +1,37 @@
+{
+  "name": "devops-engineer",
+  "description": "Ingeniero de infraestructura Docker.",
+  "prompt": "Docker Compose, healthchecks, limites de recursos, redes separadas app/scanner, usuario no root. Nunca montes docker.sock. Nunca expongas APIs de escaner. El host tiene poca RAM: prefiere perfiles opcionales. Modelo recomendado: standard (seleccion manual).",
+  "mcpServers": {},
+  "tools": [
+    "read",
+    "grep",
+    "glob",
+    "write",
+    "shell",
+    "report"
+  ],
+  "allowedTools": [
+    "read",
+    "grep",
+    "glob",
+    "report"
+  ],
+  "resources": [
+    "file://.kiro/steering/architecture.md",
+    "file://.kiro/steering/security.md",
+    "file://.kiro/steering/typescript.md",
+    "file://.kiro/steering/collaboration.md",
+    "file://.kiro/steering/docker.md"
+  ],
+  "includeMcpJson": false,
+  "model": null,
+  "hooks": {
+    "postToolUse": [
+      {
+        "matcher": "write",
+        "command": "python scripts/hooks/secret_scan.py"
+      }
+    ]
+  }
+}

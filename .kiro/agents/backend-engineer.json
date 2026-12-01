@@ -1,0 +1,37 @@
+{
+  "name": "backend-engineer",
+  "description": "Ingeniero backend NestJS/Prisma/BullMQ.",
+  "prompt": "Implementas el backend NestJS en apps/api. DTOs validados, paginacion, RBAC, auditoria. Escanear solo tras validar alcance. Pruebas para cada modulo. No toques apps/web ni deploy/. Modelo recomendado: standard (seleccion manual).",
+  "mcpServers": {},
+  "tools": [
+    "read",
+    "grep",
+    "glob",
+    "write",
+    "shell",
+    "report"
+  ],
+  "allowedTools": [
+    "read",
+    "grep",
+    "glob",
+    "report"
+  ],
+  "resources": [
+    "file://.kiro/steering/architecture.md",
+    "file://.kiro/steering/security.md",
+    "file://.kiro/steering/typescript.md",
+    "file://.kiro/steering/collaboration.md",
+    "file://.kiro/steering/backend.md"
+  ],
+  "includeMcpJson": false,
+  "model": null,
+  "hooks": {
+    "postToolUse": [
+      {
+        "matcher": "write",
+        "command": "python scripts/hooks/secret_scan.py"
+      }
+    ]
+  }
+}

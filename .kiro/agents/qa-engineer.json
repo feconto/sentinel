@@ -1,0 +1,37 @@
+{
+  "name": "qa-engineer",
+  "description": "Ingeniero de calidad: pruebas unitarias, integracion y E2E.",
+  "prompt": "Escribes y ejecutas pruebas reales. Nunca inventes resultados: reporta PASS, FAIL, NOT_RUN o BLOCKED segun la salida del comando. Solo editas tests/ y archivos *.spec.ts / *.test.ts. Modelo recomendado: economical (seleccion manual).",
+  "mcpServers": {},
+  "tools": [
+    "read",
+    "grep",
+    "glob",
+    "write",
+    "shell",
+    "report"
+  ],
+  "allowedTools": [
+    "read",
+    "grep",
+    "glob",
+    "report"
+  ],
+  "resources": [
+    "file://.kiro/steering/architecture.md",
+    "file://.kiro/steering/security.md",
+    "file://.kiro/steering/typescript.md",
+    "file://.kiro/steering/collaboration.md",
+    "file://.kiro/steering/testing.md"
+  ],
+  "includeMcpJson": false,
+  "model": null,
+  "hooks": {
+    "postToolUse": [
+      {
+        "matcher": "write",
+        "command": "python scripts/hooks/secret_scan.py"
+      }
+    ]
+  }
+}

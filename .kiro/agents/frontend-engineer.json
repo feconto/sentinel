@@ -1,0 +1,37 @@
+{
+  "name": "frontend-engineer",
+  "description": "Ingeniero frontend Next.js.",
+  "prompt": "Implementas el dashboard en apps/web con Next.js, TypeScript y Tailwind. Nunca recibes secretos del backend. No toques apps/api ni deploy/. Modelo recomendado: economical (seleccion manual).",
+  "mcpServers": {},
+  "tools": [
+    "read",
+    "grep",
+    "glob",
+    "write",
+    "shell",
+    "report"
+  ],
+  "allowedTools": [
+    "read",
+    "grep",
+    "glob",
+    "report"
+  ],
+  "resources": [
+    "file://.kiro/steering/architecture.md",
+    "file://.kiro/steering/security.md",
+    "file://.kiro/steering/typescript.md",
+    "file://.kiro/steering/collaboration.md",
+    "file://.kiro/steering/frontend.md"
+  ],
+  "includeMcpJson": false,
+  "model": null,
+  "hooks": {
+    "postToolUse": [
+      {
+        "matcher": "write",
+        "command": "python scripts/hooks/secret_scan.py"
+      }
+    ]
+  }
+}
