@@ -13,12 +13,11 @@ import { Page } from '../../common/pagination';
 import { AuditSink } from '../audit/audit.service';
 import type { AccessClaims } from '../auth/token.service';
 import { ProjectsService } from '../projects/projects.service';
-import { PassiveHttpEngine } from '../scanner-engines/passive-http.engine';
+import { INTENSITIES, Intensity, isIntensity, PROFILES } from '../scanner-engines/intensity';
+import { WebAuditEngine } from '../scanner-engines/web-audit.engine';
 import { ScopeViolation } from '../scanner-engines/pinned-http';
 import { NormalizedFinding } from '../scanner-engines/scanner-engine';
 
-export const AVAILABLE_PROFILES = ['passive'] as const;
-const SCAN_TIMEOUT_MS = 15_000;
 const MAX_CONCURRENT = 2;
 
 export function fingerprintOf(engine: string, assetId: string, f: NormalizedFinding): string {
@@ -46,12 +45,13 @@ export class ScansService implements OnApplicationShutdown {
     private readonly db: PrismaService,
     private readonly projects: ProjectsService,
     private readonly audit: AuditSink,
-    private readonly passive: PassiveHttpEngine,
+    private readonly engine: WebAuditEngine,
   ) {}
 
   async start(ctx: Ctx, projectId: string, url: string, profile: string) {
-    if (!(AVAILABLE_PROFILES as readonly string[]).includes(profile)) {
-      throw new UnprocessableEntityException({ code: 'profile_not_available', message: `profile "${profile}" not implemented yet` });
+    const intensity = (profile === 'passive' ? 'low' : profile);
+    if (!isIntensity(intensity)) {
+      throw new UnprocessableEntityException({ code: 'invalid_intensity', message: `intensity must be one of ${INTENSITIES.join(', ')}` });
     }
     if (this.running >= MAX_CONCURRENT) {
       throw new UnprocessableEntityException({ code: 'busy', message: 'too many scans running, try again later' });
@@ -71,28 +71,28 @@ export class ScansService implements OnApplicationShutdown {
       data: {
         projectId,
         assetId: asset.id,
-        profile,
+        profile: intensity,
         requestedById: ctx.user.sub,
-        engines: [{ id: this.passive.id, version: this.passive.version }],
+        engines: [{ id: this.engine.id, version: this.engine.version, intensity }],
       },
     });
     await this.audit.record({
       actorId: ctx.user.sub, action: 'scan.create', entity: 'scan', entityId: scan.id, ip: ctx.ip,
-      metadata: { projectId, assetId: asset.id, profile },
+      metadata: { projectId, assetId: asset.id, intensity },
     });
     this.running += 1;
     setImmediate(() => {
-      void this.execute(scan.id, projectId, asset.id, asset.baseUrl).finally(() => {
+      void this.execute(scan.id, projectId, asset.id, asset.baseUrl, intensity).finally(() => {
         this.running -= 1;
       });
     });
     return scan;
   }
 
-  private async execute(scanId: string, projectId: string, assetId: string, targetUrl: string): Promise<void> {
+  private async execute(scanId: string, projectId: string, assetId: string, targetUrl: string, intensity: Intensity): Promise<void> {
     const ac = new AbortController();
     this.controllers.set(scanId, ac);
-    const timer = setTimeout(() => ac.abort(), SCAN_TIMEOUT_MS * 2);
+    const timer = setTimeout(() => ac.abort(), PROFILES[intensity].totalTimeoutMs);
     try {
       await this.db.scan.update({ where: { id: scanId }, data: { status: 'running', startedAt: new Date() } });
       const project = await this.db.project.findUniqueOrThrow({ where: { id: projectId }, include: { scopes: true } });
@@ -102,7 +102,7 @@ export class ScansService implements OnApplicationShutdown {
         allowedHostPatterns: [s.hostPattern], allowPrivate: s.allowPrivate, excludedPaths: excluded,
       }));
 
-      const result = await this.passive.run({ scanId, targetUrl, policies, timeoutMs: SCAN_TIMEOUT_MS }, ac.signal);
+      const result = await this.engine.run({ scanId, targetUrl, policies, timeoutMs: PROFILES[intensity].requestTimeoutMs, intensity }, ac.signal);
       const rows = new Map<string, Prisma.FindingCreateManyInput>();
       for (const f of result.findings) {
         const fp = fingerprintOf(result.engine, assetId, f);

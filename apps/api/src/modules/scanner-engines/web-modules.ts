@@ -1,0 +1,379 @@
+import { randomBytes } from 'node:crypto';
+import type { HttpClient, HttpResult } from './http-client';
+import type { IntensityProfile } from './intensity';
+import type { NormalizedFinding, SeverityLevel } from './scanner-engine';
+import { ScopeViolation } from './pinned-http';
+
+export class BudgetExceeded extends Error {}
+
+export interface Env {
+  http: HttpClient;
+  profile: IntensityProfile;
+  start: URL;
+  signal: AbortSignal;
+  findings: NormalizedFinding[];
+  coverage: { pages: string[]; forms: number; paramsTested: number; skippedOutOfScope: number; moduleErrors: Record<string, string> };
+  aggressive: boolean;
+}
+
+const A01 = 'A01:2021-Broken Access Control';
+const A03 = 'A03:2021-Injection';
+const A05 = 'A05:2021-Security Misconfiguration';
+
+const clip = (s: string, n = 200) => (s.length > n ? `${s.slice(0, n)}...` : s);
+const originPath = (u: string) => {
+  const x = new URL(u);
+  return `${x.protocol}//${x.host}${x.pathname}`;
+};
+const isHtml = (r: HttpResult) => String(r.headers['content-type'] ?? '').toLowerCase().includes('html');
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Envuelve el cliente con presupuesto de peticiones, pausa y cancelacion. */
+export function budgeted(inner: HttpClient, p: IntensityProfile, signal: AbortSignal): HttpClient {
+  let used = 0;
+  let last = 0;
+  return async (req) => {
+    if (signal.aborted) throw new BudgetExceeded('aborted');
+    if (used >= p.maxRequests) throw new BudgetExceeded('request budget');
+    used += 1;
+    const wait = last + p.delayMs - Date.now();
+    if (wait > 0) await sleep(wait);
+    last = Date.now();
+    return inner(req);
+  };
+}
+
+/** Una peticion que tolera fuera de alcance y errores de red; el presupuesto agotado si se propaga. */
+async function tryGet(env: Env, url: string, req: Partial<Parameters<HttpClient>[0]> = {}): Promise<HttpResult | null> {
+  try {
+    return await env.http({ url, ...req });
+  } catch (e) {
+    if (e instanceof BudgetExceeded) throw e;
+    if (e instanceof ScopeViolation) {
+      env.coverage.skippedOutOfScope += 1;
+      return null;
+    }
+    return null;
+  }
+}
+
+function add(env: Env, f: Omit<NormalizedFinding, 'endpoint'> & { endpoint: string }): void {
+  env.findings.push({ ...f, endpoint: originPath(f.endpoint) });
+}
+
+// ---------------------------------------------------------------- crawler
+
+export interface Form {
+  action: string;
+  method: string;
+  fields: string[];
+}
+export interface CrawlState {
+  pages: Map<string, HttpResult>;
+  forms: Form[];
+  /** URLs con parametros de query, para sondeo. */
+  paramUrls: Map<string, URL>;
+}
+
+export function extractLinks(html: string, base: string): string[] {
+  const out = new Set<string>();
+  for (const m of html.matchAll(/\b(?:href|src|action)\s*=\s*["']([^"'#\s]+)["']/gi)) {
+    try {
+      const u = new URL(m[1], base);
+      if (u.protocol === 'http:' || u.protocol === 'https:') out.add(u.toString());
+    } catch {
+      /* enlace invalido */
+    }
+  }
+  return [...out];
+}
+
+export function extractForms(html: string, base: string): Form[] {
+  const forms: Form[] = [];
+  for (const m of html.matchAll(/<form\b([^>]*)>([\s\S]*?)<\/form>/gi)) {
+    const attrs = m[1];
+    const action = /action\s*=\s*["']([^"']*)["']/i.exec(attrs)?.[1] ?? '';
+    const method = (/method\s*=\s*["']([^"']*)["']/i.exec(attrs)?.[1] ?? 'get').toLowerCase();
+    const fields = [...m[2].matchAll(/<(?:input|textarea|select)\b[^>]*\bname\s*=\s*["']([^"']+)["']/gi)].map((x) => x[1]);
+    try {
+      forms.push({ action: new URL(action || base, base).toString(), method, fields: [...new Set(fields)] });
+    } catch {
+      /* accion invalida */
+    }
+  }
+  return forms;
+}
+
+const STATIC_EXT = /\.(?:png|jpe?g|gif|svg|ico|css|woff2?|ttf|eot|map|mp4|mp3|pdf|zip|gz)(?:\?|$)/i;
+
+export async function crawl(env: Env): Promise<CrawlState> {
+  const st: CrawlState = { pages: new Map(), forms: [], paramUrls: new Map() };
+  const queue: Array<{ url: string; depth: number }> = [{ url: env.start.toString(), depth: 0 }];
+  const seen = new Set<string>([env.start.toString()]);
+  while (queue.length && st.pages.size < env.profile.maxPages) {
+    const { url, depth } = queue.shift()!;
+    const r = await tryGet(env, url);
+    if (!r || r.status >= 400 || !isHtml(r)) continue;
+    st.pages.set(url, r);
+    env.coverage.pages.push(originPath(url));
+    for (const f of extractForms(r.body, url)) st.forms.push(f);
+    if (depth >= env.profile.maxDepth) continue;
+    for (const l of extractLinks(r.body, url)) {
+      const u = new URL(l);
+      if (u.host !== env.start.host || STATIC_EXT.test(u.pathname) || seen.has(l)) continue;
+      seen.add(l);
+      if (u.search) st.paramUrls.set(l, u);
+      queue.push({ url: l, depth: depth + 1 });
+    }
+  }
+  env.coverage.forms = st.forms.length;
+  for (const f of st.forms) {
+    if (f.method !== 'get' || f.fields.length === 0) continue;
+    const u = new URL(f.action);
+    for (const name of f.fields) u.searchParams.set(name, 'test');
+    st.paramUrls.set(u.toString(), u);
+  }
+  return st;
+}
+
+// ---------------------------------------------------------------- sensitive paths
+
+interface PathCheck {
+  path: string;
+  title: string;
+  severity: SeverityLevel;
+  cwe: string;
+  match: (r: HttpResult) => boolean;
+  fix: string;
+}
+const nonHtml = (r: HttpResult) => !isHtml(r);
+const body = (re: RegExp) => (r: HttpResult) => re.test(r.body);
+
+/** Ordenadas por valor: el nivel bajo del diccionario usa las primeras. */
+export const PATH_CHECKS: PathCheck[] = [
+  { path: '/.git/HEAD', title: 'Repositorio .git expuesto', severity: 'high', cwe: 'CWE-538', match: body(/^ref:\s*refs\//), fix: 'Bloquear el acceso a /.git y no desplegar el directorio.' },
+  { path: '/.env', title: 'Archivo .env expuesto', severity: 'critical', cwe: 'CWE-538', match: body(/^[A-Z][A-Z0-9_]{2,}\s*=/m), fix: 'Sacar .env del directorio publico y rotar los secretos expuestos.' },
+  { path: '/.git/config', title: 'Configuracion de .git expuesta', severity: 'high', cwe: 'CWE-538', match: body(/\[core\]/), fix: 'Bloquear el acceso a /.git.' },
+  { path: '/.svn/entries', title: 'Repositorio .svn expuesto', severity: 'high', cwe: 'CWE-538', match: nonHtml, fix: 'Bloquear /.svn.' },
+  { path: '/backup.zip', title: 'Respaldo descargable (backup.zip)', severity: 'high', cwe: 'CWE-530', match: nonHtml, fix: 'Quitar respaldos del directorio publico.' },
+  { path: '/backup.sql', title: 'Volcado SQL expuesto', severity: 'critical', cwe: 'CWE-530', match: body(/(CREATE TABLE|INSERT INTO|DROP TABLE)/i), fix: 'Quitar volcados de base de datos del directorio publico.' },
+  { path: '/dump.sql', title: 'Volcado SQL expuesto', severity: 'critical', cwe: 'CWE-530', match: body(/(CREATE TABLE|INSERT INTO)/i), fix: 'Quitar volcados de base de datos del directorio publico.' },
+  { path: '/database.sql', title: 'Volcado SQL expuesto', severity: 'critical', cwe: 'CWE-530', match: body(/(CREATE TABLE|INSERT INTO)/i), fix: 'Quitar volcados de base de datos del directorio publico.' },
+  { path: '/wp-config.php.bak', title: 'Copia de wp-config expuesta', severity: 'critical', cwe: 'CWE-530', match: body(/DB_PASSWORD/), fix: 'Quitar copias de configuracion.' },
+  { path: '/config.php.bak', title: 'Copia de configuracion expuesta', severity: 'high', cwe: 'CWE-530', match: body(/(password|passwd|secret)/i), fix: 'Quitar copias de configuracion.' },
+  { path: '/server-status', title: 'server-status de Apache accesible', severity: 'medium', cwe: 'CWE-200', match: body(/Apache Server Status/i), fix: 'Restringir /server-status a localhost.' },
+  { path: '/server-info', title: 'server-info de Apache accesible', severity: 'medium', cwe: 'CWE-200', match: body(/Apache Server Information/i), fix: 'Restringir /server-info.' },
+  { path: '/phpinfo.php', title: 'phpinfo() expuesto', severity: 'medium', cwe: 'CWE-200', match: body(/phpinfo\(\)|PHP Version/i), fix: 'Eliminar phpinfo.php.' },
+  { path: '/info.php', title: 'phpinfo() expuesto', severity: 'medium', cwe: 'CWE-200', match: body(/phpinfo\(\)|PHP Version/i), fix: 'Eliminar info.php.' },
+  { path: '/actuator/env', title: 'Spring Actuator /env expuesto', severity: 'high', cwe: 'CWE-200', match: body(/"propertySources"|"activeProfiles"/), fix: 'Proteger o desactivar los endpoints de Actuator.' },
+  { path: '/actuator/heapdump', title: 'Spring Actuator heapdump expuesto', severity: 'critical', cwe: 'CWE-200', match: nonHtml, fix: 'Desactivar heapdump.' },
+  { path: '/actuator', title: 'Spring Actuator expuesto', severity: 'medium', cwe: 'CWE-200', match: body(/"_links"/), fix: 'Proteger los endpoints de Actuator.' },
+  { path: '/swagger.json', title: 'Documentacion de API publica (swagger.json)', severity: 'low', cwe: 'CWE-200', match: body(/"swagger"|"openapi"/), fix: 'Restringir la documentacion en produccion.' },
+  { path: '/openapi.json', title: 'Documentacion de API publica (openapi.json)', severity: 'low', cwe: 'CWE-200', match: body(/"openapi"/), fix: 'Restringir la documentacion en produccion.' },
+  { path: '/v2/api-docs', title: 'Documentacion de API publica', severity: 'low', cwe: 'CWE-200', match: body(/"swagger"/), fix: 'Restringir la documentacion en produccion.' },
+  { path: '/api/docs', title: 'Documentacion de API publica', severity: 'info', cwe: 'CWE-200', match: body(/swagger|openapi/i), fix: 'Restringir la documentacion en produccion.' },
+  { path: '/.htpasswd', title: '.htpasswd expuesto', severity: 'high', cwe: 'CWE-538', match: body(/^[^:\s]+:\S+/m), fix: 'Mover .htpasswd fuera del directorio publico.' },
+  { path: '/.htaccess', title: '.htaccess legible', severity: 'low', cwe: 'CWE-538', match: body(/(RewriteEngine|AuthType|Require )/i), fix: 'Denegar la lectura de .htaccess.' },
+  { path: '/web.config', title: 'web.config legible', severity: 'medium', cwe: 'CWE-538', match: body(/<configuration/i), fix: 'Denegar la lectura de web.config.' },
+  { path: '/composer.json', title: 'composer.json expuesto', severity: 'low', cwe: 'CWE-200', match: body(/"require"/), fix: 'Quitar archivos de dependencias del directorio publico.' },
+  { path: '/package.json', title: 'package.json expuesto', severity: 'low', cwe: 'CWE-200', match: body(/"dependencies"|"scripts"/), fix: 'Quitar archivos de dependencias del directorio publico.' },
+  { path: '/.DS_Store', title: '.DS_Store expuesto', severity: 'low', cwe: 'CWE-538', match: (r) => r.body.startsWith('\u0000\u0000\u0000\u0001Bud1'), fix: 'Quitar .DS_Store.' },
+  { path: '/id_rsa', title: 'Posible clave privada SSH expuesta', severity: 'critical', cwe: 'CWE-321', match: body(/BEGIN (RSA|OPENSSH) PRIVATE KEY/), fix: 'Quitar la clave y rotarla.' },
+  { path: '/admin/', title: 'Panel /admin/ accesible', severity: 'info', cwe: 'CWE-200', match: (r) => r.status === 200 && isHtml(r), fix: 'Restringir el panel por IP o autenticacion.' },
+  { path: '/phpmyadmin/', title: 'phpMyAdmin accesible', severity: 'medium', cwe: 'CWE-200', match: body(/phpMyAdmin/i), fix: 'Restringir phpMyAdmin por IP o quitarlo.' },
+  { path: '/adminer.php', title: 'Adminer accesible', severity: 'medium', cwe: 'CWE-200', match: body(/Adminer/i), fix: 'Quitar Adminer.' },
+  { path: '/.well-known/security.txt', title: 'security.txt presente', severity: 'info', cwe: 'CWE-200', match: body(/Contact:/i), fix: 'Informativo.' },
+  { path: '/crossdomain.xml', title: 'crossdomain.xml permisivo', severity: 'low', cwe: 'CWE-942', match: body(/allow-access-from[^>]*domain="\*"/i), fix: 'Restringir los dominios permitidos.' },
+  { path: '/robots.txt', title: 'robots.txt lista rutas ocultas', severity: 'info', cwe: 'CWE-200', match: body(/Disallow:\s*\/\S+/i), fix: 'No usar robots.txt para ocultar rutas sensibles.' },
+];
+// Extension del diccionario para el nivel agresivo.
+const EXTRA_BACKUPS = ['index.php~', 'index.php.bak', 'index.php.old', 'index.html.bak', 'app.zip', 'site.zip', 'www.zip', 'db.sql', 'data.sql', 'backup.tar.gz', 'backup.tar', 'old.zip', 'config.old', 'config.bak', 'settings.py.bak', 'application.yml', 'application.properties', 'appsettings.json', 'secrets.json', 'credentials.json', 'docker-compose.yml', 'Dockerfile', '.dockerenv', '.npmrc', '.bash_history', 'error_log', 'error.log', 'access.log', 'debug.log', 'storage/logs/laravel.log', 'logs/error.log', 'test.php', 'test.html', 'temp.php', 'upload.php', 'console', 'debug', 'metrics', 'health', 'graphql', 'api/v1/users', 'api/users', 'api/swagger'];
+for (const p of EXTRA_BACKUPS) {
+  PATH_CHECKS.push({
+    path: `/${p}`, title: `Recurso sensible accesible: /${p}`, severity: 'medium', cwe: 'CWE-538',
+    match: (r) => r.status === 200 && (nonHtml(r) || /(password|secret|api[_-]?key|token|Traceback|Exception)/i.test(r.body)),
+    fix: 'Quitar el recurso del directorio publico o restringir el acceso.',
+  });
+}
+
+export async function sensitivePaths(env: Env): Promise<void> {
+  const origin = env.start.origin;
+  // Linea base para detectar paginas "soft 404" que responden 200 a todo.
+  const probe = await tryGet(env, `${origin}/sentinel-${randomBytes(6).toString('hex')}`);
+  const soft404 = probe?.status === 200;
+  const list = PATH_CHECKS.slice(0, env.profile.pathListSize);
+  for (const c of list) {
+    if (env.signal.aborted) return;
+    const r = await tryGet(env, `${origin}${c.path}`);
+    if (!r || r.status !== 200) continue;
+    if (soft404 && probe && r.body === probe.body) continue;
+    if (!c.match(r)) continue;
+    add(env, {
+      ruleId: `path.${c.path.replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$/g, '').toLowerCase()}`,
+      title: c.title,
+      description: `La ruta ${c.path} responde 200 y su contenido coincide con el patron esperado.`,
+      severity: c.severity, cwe: c.cwe, owasp: A05, endpoint: `${origin}${c.path}`,
+      evidence: { status: r.status, contentType: String(r.headers['content-type'] ?? ''), sample: clip(r.body.replace(/[^\x20-\x7e\n]/g, '.'), 120) },
+      remediation: c.fix,
+    });
+  }
+}
+
+// ---------------------------------------------------------------- methods, cors, listing, errors
+
+export async function httpMethods(env: Env): Promise<void> {
+  const url = env.start.toString();
+  const opt = await tryGet(env, url, { method: 'OPTIONS' });
+  const allow = String(opt?.headers['allow'] ?? '');
+  const risky = allow.split(',').map((s) => s.trim().toUpperCase()).filter((m) => ['PUT', 'DELETE', 'TRACE', 'CONNECT', 'PATCH'].includes(m));
+  if (risky.length) {
+    add(env, {
+      ruleId: 'methods.risky-allowed', title: `Metodos HTTP riesgosos anunciados: ${risky.join(', ')}`,
+      description: 'El servidor anuncia metodos que normalmente no deben estar abiertos al publico. No se probaron con escritura.',
+      severity: 'low', cwe: 'CWE-749', owasp: A05, endpoint: url, evidence: { allow },
+      remediation: 'Deshabilitar los metodos que la aplicacion no use.',
+    });
+  }
+  const tr = await tryGet(env, url, { method: 'TRACE', headers: { 'x-sentinel-probe': 'trace-check' } });
+  if (tr && tr.status === 200 && /x-sentinel-probe/i.test(tr.body)) {
+    add(env, {
+      ruleId: 'methods.trace-enabled', title: 'TRACE habilitado',
+      description: 'El servidor responde a TRACE devolviendo la peticion, lo que permite robo de cabeceras (XST).',
+      severity: 'medium', cwe: 'CWE-16', owasp: A05, endpoint: url, evidence: { status: tr.status },
+      remediation: 'Deshabilitar TRACE (TraceEnable off).',
+    });
+  }
+}
+
+export async function cors(env: Env): Promise<void> {
+  const url = env.start.toString();
+  const evil = 'https://evil.sentinel.test';
+  const r = await tryGet(env, url, { headers: { origin: evil } });
+  if (!r) return;
+  const acao = String(r.headers['access-control-allow-origin'] ?? '');
+  const creds = String(r.headers['access-control-allow-credentials'] ?? '').toLowerCase() === 'true';
+  if (acao === evil || (acao === '*' && creds)) {
+    add(env, {
+      ruleId: creds ? 'cors.reflect-with-credentials' : 'cors.reflect-origin',
+      title: creds ? 'CORS refleja cualquier origen con credenciales' : 'CORS refleja cualquier origen',
+      description: 'La respuesta permite a un origen arbitrario leer respuestas del sitio.',
+      severity: creds ? 'high' : 'low', cwe: 'CWE-942', owasp: A05, endpoint: url,
+      evidence: { sentOrigin: evil, 'access-control-allow-origin': acao, 'access-control-allow-credentials': creds },
+      remediation: 'Usar una lista fija de origenes permitidos y no combinar con credenciales.',
+    });
+  }
+}
+
+const ERR_PATTERNS: Array<[RegExp, string]> = [
+  [/Traceback \(most recent call last\)/, 'Python traceback'],
+  [/at [\w$.]+\([\w$.]+\.java:\d+\)/, 'Java stack trace'],
+  [/(Fatal error|Warning|Notice): .* in \S+ on line \d+/, 'PHP error'],
+  [/System\.\w+Exception: /, '.NET exception'],
+  [/(node_modules|at Object\.<anonymous>|at Module\._compile)/, 'Node stack trace'],
+  [/Whitelabel Error Page/, 'Spring error page'],
+];
+
+export function checkPageContent(env: Env, pages: Map<string, HttpResult>): void {
+  for (const [url, r] of pages) {
+    if (/<title>\s*Index of \//i.test(r.body)) {
+      add(env, {
+        ruleId: 'content.directory-listing', title: 'Listado de directorio habilitado',
+        description: 'El servidor muestra el contenido del directorio.', severity: 'medium', cwe: 'CWE-548', owasp: A05,
+        endpoint: url, evidence: { status: r.status, title: 'Index of /' },
+        remediation: 'Deshabilitar autoindex / Options -Indexes.',
+      });
+    }
+    for (const [re, label] of ERR_PATTERNS) {
+      const m = re.exec(r.body);
+      if (m) {
+        add(env, {
+          ruleId: 'content.error-disclosure', title: `Error detallado visible: ${label}`,
+          description: 'La pagina muestra trazas o errores internos que ayudan a un atacante.', severity: 'low', cwe: 'CWE-209',
+          owasp: A05, endpoint: url, evidence: { kind: label, sample: clip(m[0], 120) },
+          remediation: 'Mostrar paginas de error genericas y registrar el detalle solo en el servidor.',
+        });
+        break;
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------- parameter probes
+
+const SQL_ERRORS = /(you have an error in your sql syntax|warning: mysql|unclosed quotation mark|quoted string not properly terminated|pg_query\(\)|PSQLException|syntax error at or near|SQLite3?::|sqlite_error|ORA-\d{5}|SQLSTATE\[|System\.Data\.SqlClient|mysqli?_)/i;
+const REDIRECT_PARAMS = /^(next|url|redirect|redirect_uri|redirect_url|return|returnurl|return_to|dest|destination|continue|goto|target|r|u)$/i;
+
+function withParam(u: URL, name: string, value: string): string {
+  const c = new URL(u.toString());
+  c.searchParams.set(name, value);
+  return c.toString();
+}
+
+export async function parameterProbes(env: Env, st: CrawlState): Promise<void> {
+  const mods = new Set(env.profile.modules);
+  let tested = 0;
+  const max = env.profile.maxParamProbes;
+  const doneKeys = new Set<string>();
+  for (const [, u] of st.paramUrls) {
+    for (const name of new Set(u.searchParams.keys())) {
+      const key = `${u.host}${u.pathname}?${name}`;
+      if (doneKeys.has(key)) continue;
+      doneKeys.add(key);
+      if (tested >= max) return;
+      tested += 1;
+      env.coverage.paramsTested = tested;
+      const baseline = await tryGet(env, u.toString());
+      if (!baseline) continue;
+
+      if (mods.has('reflected-xss')) {
+        const mark = `sntl${randomBytes(4).toString('hex')}`;
+        const payloads = [`${mark}"'<x>`, ...(env.aggressive ? [`"><${mark}>`] : [])];
+        for (const p of payloads) {
+          const r = await tryGet(env, withParam(u, name, p));
+          if (r && isHtml(r) && r.body.includes(p)) {
+            add(env, {
+              ruleId: 'xss.reflected', title: `XSS reflejado probable en parametro "${name}"`,
+              description: 'El valor enviado vuelve en la respuesta sin codificar caracteres HTML (<, >, comillas).',
+              severity: 'high', cwe: 'CWE-79', owasp: A03, endpoint: u.toString(), parameter: name,
+              evidence: { marker: p, reflectedRaw: true, status: r.status },
+              remediation: 'Codificar la salida segun el contexto (HTML, atributo, JS) y aplicar una CSP.',
+            });
+            break;
+          }
+        }
+      }
+
+      if (mods.has('sql-injection-error')) {
+        const payloads = ["'", ...(env.aggressive ? ['"', '\\', "')"] : [])];
+        for (const p of payloads) {
+          const r = await tryGet(env, withParam(u, name, `${u.searchParams.get(name) ?? ''}${p}`));
+          if (r && SQL_ERRORS.test(r.body) && !SQL_ERRORS.test(baseline.body)) {
+            const m = SQL_ERRORS.exec(r.body)!;
+            add(env, {
+              ruleId: 'sqli.error-based', title: `Posible inyeccion SQL en parametro "${name}"`,
+              description: 'Una comilla en el parametro produjo un mensaje de error de base de datos que no aparece con el valor normal.',
+              severity: 'high', cwe: 'CWE-89', owasp: A03, endpoint: u.toString(), parameter: name,
+              evidence: { payload: p, dbError: clip(m[0], 100), status: r.status },
+              remediation: 'Usar consultas parametrizadas en todo acceso a la base de datos.',
+            });
+            break;
+          }
+        }
+      }
+
+      if (mods.has('open-redirect') && REDIRECT_PARAMS.test(name)) {
+        const target = 'https://sentinel-redirect.invalid/x';
+        const r = await tryGet(env, withParam(u, name, target));
+        const loc = String(r?.headers.location ?? '');
+        if (r && r.status >= 300 && r.status < 400 && loc.startsWith(target)) {
+          add(env, {
+            ruleId: 'redirect.open', title: `Redireccion abierta en parametro "${name}"`,
+            description: 'El sitio redirige a una URL externa elegida por quien hace la peticion.', severity: 'medium',
+            cwe: 'CWE-601', owasp: A01, endpoint: u.toString(), parameter: name,
+            evidence: { status: r.status, location: loc }, remediation: 'Validar el destino contra una lista de rutas internas.',
+          });
+        }
+      }
+    }
+  }
+}

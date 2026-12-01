@@ -7,13 +7,14 @@ import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { Roles } from '../auth/roles.decorator';
 import { RolesGuard } from '../auth/roles.guard';
 import type { AccessClaims } from '../auth/token.service';
+import { PROFILES } from '../scanner-engines/intensity';
 import { ScansService } from './scans.service';
 
 export class StartScanDto {
   @IsString() @MaxLength(2048)
   url!: string;
 
-  @IsOptional() @IsIn(['passive', 'standard', 'authenticated', 'api', 'full'])
+  @IsOptional() @IsIn(['low', 'medium', 'high', 'aggressive', 'passive'])
   profile?: string;
 }
 
@@ -33,7 +34,12 @@ export class ScansController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: StartScanDto,
   ) {
-    return this.svc.start({ user, ip }, id, dto.url, dto.profile ?? 'passive');
+    return this.svc.start({ user, ip }, id, dto.url, dto.profile ?? 'medium');
+  }
+
+  @Get('scan-intensities')
+  intensities() {
+    return Object.entries(PROFILES).map(([id, p]) => ({ id, label: p.label, description: p.description, modules: p.modules, maxPages: p.maxPages, maxRequests: p.maxRequests }));
   }
 
   @Get('projects/:id/scans')

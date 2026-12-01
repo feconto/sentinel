@@ -1,18 +1,10 @@
 "use client";
 
-import { useRouter } from "next/navigation";
-import { useEffect, useState, type ReactNode } from "react";
-import { auth } from "@/lib/api";
+import type { ReactNode } from "react";
 
-/** Redirige a /login si no hay token. */
+/** Modo local de un solo usuario: no hay login. Se deja el envoltorio por si se activa AUTH_MODE=jwt. */
 export function RequireAuth({ children }: { children: ReactNode }) {
-  const router = useRouter();
-  const [ok, setOk] = useState(false);
-  useEffect(() => {
-    if (!auth.get()) router.replace("/login");
-    else setOk(true);
-  }, [router]);
-  return ok ? <>{children}</> : null;
+  return <>{children}</>;
 }
 
 export function Card({ title, children }: { title?: string; children: ReactNode }) {

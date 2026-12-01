@@ -118,6 +118,9 @@ services:
   sentinel-lab-target:
     image: nginx:1.27-alpine
     profiles: ["lab"]
+    volumes:
+      - ./lab/default.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./lab/files:/usr/share/nginx/html/files:ro
     networks: [app-net]
     restart: unless-stopped
     mem_limit: 64m

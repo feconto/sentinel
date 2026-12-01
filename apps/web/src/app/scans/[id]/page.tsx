@@ -42,7 +42,7 @@ export default function ScanDetailPage() {
               <div><dt className="text-xs text-slate-500">Objetivo</dt><dd className="font-mono text-slate-200">{scan.asset.baseUrl}</dd></div>
               <div><dt className="text-xs text-slate-500">Estado</dt><dd><StatusText s={scan.status} /></dd></div>
               <div><dt className="text-xs text-slate-500">Perfil</dt><dd className="text-slate-200">{scan.profile}</dd></div>
-              <div><dt className="text-xs text-slate-500">HTTP final</dt><dd className="text-slate-200">{scan.summary?.coverage?.status ?? "--"}</dd></div>
+              <div><dt className="text-xs text-slate-500">Cobertura</dt><dd className="text-slate-200">{scan.summary?.coverage ? `${scan.summary.coverage.pagesCrawled ?? 0} paginas, ${scan.summary.coverage.requests ?? 0} peticiones, ${scan.summary.coverage.paramsTested ?? 0} parametros` : "--"}</dd></div>
             </dl>
             {scan.error && <p className="mt-3 text-sm text-rose-400">{scan.error}</p>}
             {scan.summary && (

@@ -36,10 +36,6 @@ export async function apiFetch<T>(path: string, init?: RequestInit & { json?: un
       ...init?.headers,
     },
   });
-  if (res.status === 401 && typeof window !== "undefined" && !path.startsWith("/auth/")) {
-    auth.clear();
-    window.location.href = "/login";
-  }
   if (!res.ok) {
     let msg = `Error ${res.status}`;
     let code: string | undefined;
@@ -83,12 +79,21 @@ export interface Scan {
   profile: string;
   status: ScanStatus;
   error: string | null;
-  summary: { total: number; bySeverity: Record<string, number>; coverage?: { finalUrl?: string; status?: number } } | null;
+  summary: { total: number; bySeverity: Record<string, number>; coverage?: { status?: number; requests?: number; pagesCrawled?: number; paramsTested?: number; modules?: string[]; limits?: string; moduleErrors?: Record<string, string> } } | null;
   createdAt: string;
   startedAt: string | null;
   finishedAt: string | null;
   asset: { baseUrl: string };
   project?: { id: string; name: string };
+}
+export type Intensity = "low" | "medium" | "high" | "aggressive";
+export interface IntensityInfo {
+  id: Intensity;
+  label: string;
+  description: string;
+  modules: string[];
+  maxPages: number;
+  maxRequests: number;
 }
 export type Severity = "info" | "low" | "medium" | "high" | "critical";
 export interface Finding {
@@ -107,8 +112,6 @@ export interface Finding {
 }
 
 export const api = {
-  login: (email: string, password: string) =>
-    apiFetch<{ accessToken: string }>("/auth/login", { method: "POST", json: { email, password } }),
   projects: () => apiFetch<Page<Project>>("/projects?pageSize=100"),
   createProject: (name: string, environment: string) =>
     apiFetch<Project>("/projects", { method: "POST", json: { name, environment } }),
@@ -116,8 +119,9 @@ export const api = {
   addScope: (id: string, hostPattern: string, allowPrivate: boolean) =>
     apiFetch<Scope>(`/projects/${id}/scopes`, { method: "POST", json: { hostPattern, allowPrivate } }),
   scans: (projectId: string) => apiFetch<Page<Scan>>(`/projects/${projectId}/scans?pageSize=20`),
-  startScan: (projectId: string, url: string) =>
-    apiFetch<Scan>(`/projects/${projectId}/scans`, { method: "POST", json: { url, profile: "passive" } }),
+  startScan: (projectId: string, url: string, profile: Intensity) =>
+    apiFetch<Scan>(`/projects/${projectId}/scans`, { method: "POST", json: { url, profile } }),
+  intensities: () => apiFetch<IntensityInfo[]>("/scan-intensities"),
   scan: (id: string) => apiFetch<Scan>(`/scans/${id}`),
   findings: (id: string) => apiFetch<Page<Finding>>(`/scans/${id}/findings?pageSize=100`),
 };
