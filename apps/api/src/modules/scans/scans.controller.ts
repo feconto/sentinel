@@ -1,6 +1,6 @@
-import { Body, Controller, Get, HttpCode, Param, ParseUUIDPipe, Post, Query, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, Param, ParseUUIDPipe, Patch, Post, Query, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
-import { IsIn, IsOptional, IsString, MaxLength } from 'class-validator';
+import { IsIn, IsOptional, IsString, IsUUID, MaxLength } from 'class-validator';
 import { ClientIp, CurrentUser } from '../../common/current-user.decorator';
 import { PageQueryDto } from '../../common/pagination';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
@@ -27,6 +27,26 @@ export class StartScanDto {
    */
   @IsOptional() @IsString() @MaxLength(4000)
   credentials?: string;
+}
+
+/** admin/analyst pueden mover a needs_verification/confirmed/false_positive/accepted_risk/fixed/reopened. */
+export class SetFindingStatusDto {
+  @IsIn(['detected', 'needs_verification', 'confirmed', 'false_positive', 'accepted_risk', 'fixed', 'reopened'])
+  status!: string;
+}
+
+const FINDING_SEVERITIES = ['info', 'low', 'medium', 'high', 'critical'];
+const FINDING_STATUSES = ['detected', 'needs_verification', 'confirmed', 'false_positive', 'accepted_risk', 'fixed', 'reopened'];
+
+export class FindingsQueryDto extends PageQueryDto {
+  @IsOptional() @IsIn(FINDING_SEVERITIES)
+  severity?: string;
+
+  @IsOptional() @IsIn(FINDING_STATUSES)
+  status?: string;
+
+  @IsOptional() @IsUUID()
+  projectId?: string;
 }
 
 @ApiTags('scans')
@@ -66,5 +86,21 @@ export class ScansController {
   @Get('scans/:id/findings')
   findings(@CurrentUser() user: AccessClaims, @Param('id', ParseUUIDPipe) id: string, @Query() q: PageQueryDto) {
     return this.svc.findings({ user }, id, q.page, q.pageSize);
+  }
+
+  @Get('findings')
+  allFindings(@CurrentUser() user: AccessClaims, @Query() q: FindingsQueryDto) {
+    return this.svc.allFindings({ user }, q.page, q.pageSize, { severity: q.severity, status: q.status, projectId: q.projectId });
+  }
+
+  @Patch('findings/:id')
+  @Roles('admin', 'analyst')
+  setFindingStatus(
+    @CurrentUser() user: AccessClaims,
+    @ClientIp() ip: string | undefined,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: SetFindingStatusDto,
+  ) {
+    return this.svc.setFindingStatus({ user, ip }, id, dto.status);
   }
 }

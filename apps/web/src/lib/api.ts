@@ -124,6 +124,11 @@ export interface Finding {
   status: string;
 }
 
+export interface FindingWithContext extends Finding {
+  asset: { baseUrl: string };
+  scan: { id: string; projectId: string; project: { name: string } };
+}
+
 export const api = {
   projects: () => apiFetch<Page<Project>>("/projects?pageSize=100"),
   createProject: (name: string, environment: string) =>
@@ -137,4 +142,13 @@ export const api = {
   intensities: () => apiFetch<IntensityInfo[]>("/scan-intensities"),
   scan: (id: string) => apiFetch<Scan>(`/scans/${id}`),
   findings: (id: string) => apiFetch<Page<Finding>>(`/scans/${id}/findings?pageSize=100`),
+  allFindings: (filter: { severity?: string; status?: string; projectId?: string } = {}) => {
+    const q = new URLSearchParams({ pageSize: "100" });
+    if (filter.severity) q.set("severity", filter.severity);
+    if (filter.status) q.set("status", filter.status);
+    if (filter.projectId) q.set("projectId", filter.projectId);
+    return apiFetch<Page<FindingWithContext>>(`/findings?${q.toString()}`);
+  },
+  setFindingStatus: (id: string, status: string) =>
+    apiFetch<Finding>(`/findings/${id}`, { method: "PATCH", json: { status } }),
 };

@@ -179,6 +179,45 @@ export class ScansService implements OnApplicationShutdown {
     return { items, total, page, pageSize };
   }
 
+  /** Hallazgos de TODA la organizacion (vista Vulnerabilities), con filtros opcionales. */
+  async allFindings(
+    ctx: Ctx,
+    page: number,
+    pageSize: number,
+    filter: { severity?: string; status?: string; projectId?: string },
+  ) {
+    const where: Prisma.FindingWhereInput = {
+      scan: { project: { organizationId: ctx.user.org, deletedAt: null, ...(filter.projectId ? { id: filter.projectId } : {}) } },
+      ...(filter.severity ? { severity: filter.severity as Prisma.FindingWhereInput['severity'] } : {}),
+      ...(filter.status ? { status: filter.status as Prisma.FindingWhereInput['status'] } : {}),
+    };
+    const [items, total] = await this.db.$transaction([
+      this.db.finding.findMany({
+        where, skip: (page - 1) * pageSize, take: pageSize, orderBy: [{ severity: 'desc' }, { createdAt: 'desc' }],
+        include: { asset: { select: { baseUrl: true } }, scan: { select: { id: true, projectId: true, project: { select: { name: true } } } } },
+      }),
+      this.db.finding.count({ where }),
+    ]);
+    return { items, total, page, pageSize };
+  }
+
+  /** Cambia el estado de un hallazgo. La IA nunca llama esto con 'confirmed' sin evidencia humana. */
+  async setFindingStatus(ctx: Ctx, findingId: string, status: string) {
+    const f = await this.db.finding.findFirst({
+      where: { id: findingId, scan: { project: { organizationId: ctx.user.org, deletedAt: null } } },
+    });
+    if (!f) throw new NotFoundException('finding not found');
+    const updated = await this.db.finding.update({
+      where: { id: findingId },
+      data: { status: status as 'detected' | 'needs_verification' | 'confirmed' | 'false_positive' | 'accepted_risk' | 'fixed' | 'reopened' },
+    });
+    await this.audit.record({
+      actorId: ctx.user.sub, action: 'finding.status', entity: 'finding', entityId: findingId, ip: ctx.ip,
+      metadata: { from: f.status, to: status },
+    });
+    return updated;
+  }
+
   onApplicationShutdown(): void {
     for (const ac of this.controllers.values()) ac.abort();
   }
