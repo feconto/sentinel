@@ -16,6 +16,17 @@ export class StartScanDto {
 
   @IsOptional() @IsIn(['low', 'medium', 'high', 'aggressive', 'passive'])
   profile?: string;
+
+  /** URL de la pagina de login, si es distinta de la URL de inicio. */
+  @IsOptional() @IsString() @MaxLength(2048)
+  loginUrl?: string;
+
+  /**
+   * Una linea "usuario:clave" por intento. Nunca se guarda: solo vive en memoria
+   * durante este escaneo y nunca llega a logs, auditoria ni al resumen.
+   */
+  @IsOptional() @IsString() @MaxLength(4000)
+  credentials?: string;
 }
 
 @ApiTags('scans')
@@ -34,7 +45,7 @@ export class ScansController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: StartScanDto,
   ) {
-    return this.svc.start({ user, ip }, id, dto.url, dto.profile ?? 'medium');
+    return this.svc.start({ user, ip }, id, dto.url, dto.profile ?? 'medium', dto.loginUrl, dto.credentials);
   }
 
   @Get('scan-intensities')

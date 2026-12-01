@@ -7,8 +7,10 @@ import { ScopeViolation, validateAny } from './pinned-http';
 
 export interface HttpRequest {
   url: string;
-  method?: 'GET' | 'HEAD' | 'OPTIONS' | 'TRACE';
+  method?: 'GET' | 'HEAD' | 'OPTIONS' | 'TRACE' | 'POST';
   headers?: Record<string, string>;
+  /** Solo con method POST. form-urlencoded. */
+  body?: string;
 }
 export interface HttpResult {
   url: string;
@@ -39,11 +41,16 @@ const realTransport: NonNullable<ClientOptions['transport']> = (url, ip, req, ti
       else cb(null, ip, family);
     };
     const mod = url.protocol === 'https:' ? https : http;
+    const bodyBuf = req.body ? Buffer.from(req.body, 'utf8') : undefined;
     const r = mod.request(
       url,
       {
         method: req.method ?? 'GET', lookup, agent: false, timeout: timeoutMs, signal,
-        headers: { 'user-agent': 'SENTINEL-AI/0.1 (authorized assessment)', accept: '*/*', ...req.headers },
+        headers: {
+          'user-agent': 'SENTINEL-AI/0.1 (authorized assessment)', accept: '*/*', connection: 'close',
+          ...(bodyBuf ? { 'content-type': 'application/x-www-form-urlencoded', 'content-length': String(bodyBuf.length) } : {}),
+          ...req.headers,
+        },
         ...(url.protocol === 'https:' ? { servername: url.hostname } : {}),
       },
       (res) => {
@@ -67,7 +74,7 @@ const realTransport: NonNullable<ClientOptions['transport']> = (url, ip, req, ti
     );
     r.on('timeout', () => r.destroy(new Error('timeout')));
     r.on('error', reject);
-    r.end();
+    r.end(bodyBuf);
   });
 
 export function createClient(o: ClientOptions): HttpClient & { count: () => number } {

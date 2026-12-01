@@ -9,6 +9,8 @@ export default function ScanCenterPage() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectId, setProjectId] = useState("");
   const [url, setUrl] = useState("");
+  const [loginUrl, setLoginUrl] = useState("");
+  const [credentials, setCredentials] = useState("");
   const [levels, setLevels] = useState<IntensityInfo[]>([]);
   const [level, setLevel] = useState<Intensity>("medium");
   const [scans, setScans] = useState<Scan[]>([]);
@@ -44,7 +46,7 @@ export default function ScanCenterPage() {
     setBusy(true);
     setError(null);
     try {
-      await api.startScan(projectId, url.trim(), level);
+      await api.startScan(projectId, url.trim(), level, loginUrl.trim() || undefined, credentials.trim() || undefined);
       loadScans();
     } catch (err) {
       setError((err as Error).message);
@@ -93,6 +95,22 @@ export default function ScanCenterPage() {
                 )}
               </div>
 
+              <div>
+                <div className="mb-2 text-xs text-slate-400">
+                  Aplicacion con login (opcional): usuarios y contrasenas a probar
+                </div>
+                <input className={`${inputCls} mb-2 font-mono`} type="url"
+                  placeholder="URL de login, si es distinta de la URL anterior (opcional)"
+                  value={loginUrl} onChange={(e) => setLoginUrl(e.target.value)} />
+                <textarea className={`${inputCls} font-mono`} rows={4}
+                  placeholder={"admin:password1\njuan:pass123"}
+                  value={credentials} onChange={(e) => setCredentials(e.target.value)} />
+                <p className="mt-1 text-xs text-slate-500">
+                  Una credencial por linea, formato usuario:contrasena. Se prueban en orden y se usa la primera que
+                  funcione. No se guardan: viven solo en memoria mientras corre este escaneo.
+                </p>
+              </div>
+
               <p className="text-xs text-slate-500">
                 Solo objetivos propios o autorizados. La URL debe estar dentro del alcance del proyecto.
                 Ningun nivel envia pruebas destructivas ni de denegacion de servicio.
@@ -109,13 +127,24 @@ export default function ScanCenterPage() {
           ) : (
             <table className="w-full text-left text-sm">
               <thead className="text-xs text-slate-500">
-                <tr><th className="py-2">URL</th><th>Nivel</th><th>Estado</th><th>Hallazgos</th><th>Creado</th><th /></tr>
+                <tr><th className="py-2">URL</th><th>Nivel</th><th>Login</th><th>Estado</th><th>Hallazgos</th><th>Creado</th><th /></tr>
               </thead>
               <tbody>
                 {scans.map((s) => (
                   <tr key={s.id} className="border-t border-slate-800">
                     <td className="py-2 font-mono text-slate-200">{s.asset.baseUrl}</td>
                     <td className="text-slate-300">{s.profile}</td>
+                    <td className="text-xs">
+                      {s.summary?.coverage?.auth?.attempted ? (
+                        s.summary.coverage.auth.ok ? (
+                          <span className="text-emerald-300">entro como {s.summary.coverage.auth.username}</span>
+                        ) : (
+                          <span className="text-amber-300">fallo ({s.summary.coverage.auth.reason})</span>
+                        )
+                      ) : (
+                        <span className="text-slate-500">sin login</span>
+                      )}
+                    </td>
                     <td><StatusText s={s.status} />{s.error && <div className="text-xs text-rose-400">{s.error}</div>}</td>
                     <td className="text-slate-300">{s.summary ? s.summary.total : "--"}</td>
                     <td className="text-xs text-slate-500">{new Date(s.createdAt).toLocaleString()}</td>

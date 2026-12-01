@@ -13,12 +13,15 @@ import { Page } from '../../common/pagination';
 import { AuditSink } from '../audit/audit.service';
 import type { AccessClaims } from '../auth/token.service';
 import { ProjectsService } from '../projects/projects.service';
+import { parseCredentials } from '../scanner-engines/auth-login';
 import { INTENSITIES, Intensity, isIntensity, PROFILES } from '../scanner-engines/intensity';
 import { WebAuditEngine } from '../scanner-engines/web-audit.engine';
 import { ScopeViolation } from '../scanner-engines/pinned-http';
 import { NormalizedFinding } from '../scanner-engines/scanner-engine';
 
 const MAX_CONCURRENT = 2;
+/** Credenciales en vuelo por escaneo, solo en memoria. Se borran al terminar. */
+const PENDING_CREDENTIALS = new Map<string, { loginUrl?: string; credentials: ReturnType<typeof parseCredentials> }>();
 
 export function fingerprintOf(engine: string, assetId: string, f: NormalizedFinding): string {
   const ep = new URL(f.endpoint);
@@ -48,7 +51,7 @@ export class ScansService implements OnApplicationShutdown {
     private readonly engine: WebAuditEngine,
   ) {}
 
-  async start(ctx: Ctx, projectId: string, url: string, profile: string) {
+  async start(ctx: Ctx, projectId: string, url: string, profile: string, loginUrl?: string, credentialsText?: string) {
     const intensity = (profile === 'passive' ? 'low' : profile);
     if (!isIntensity(intensity)) {
       throw new UnprocessableEntityException({ code: 'invalid_intensity', message: `intensity must be one of ${INTENSITIES.join(', ')}` });
@@ -76,9 +79,12 @@ export class ScansService implements OnApplicationShutdown {
         engines: [{ id: this.engine.id, version: this.engine.version, intensity }],
       },
     });
+    const credentials = credentialsText ? parseCredentials(credentialsText) : [];
+    if (credentials.length) PENDING_CREDENTIALS.set(scan.id, { loginUrl, credentials });
     await this.audit.record({
       actorId: ctx.user.sub, action: 'scan.create', entity: 'scan', entityId: scan.id, ip: ctx.ip,
-      metadata: { projectId, assetId: asset.id, intensity },
+      // Nunca el contenido de las credenciales: solo si se intento usar login y cuantas.
+      metadata: { projectId, assetId: asset.id, intensity, loginAttempted: credentials.length > 0, credentialCount: credentials.length },
     });
     this.running += 1;
     setImmediate(() => {
@@ -102,7 +108,14 @@ export class ScansService implements OnApplicationShutdown {
         allowedHostPatterns: [s.hostPattern], allowPrivate: s.allowPrivate, excludedPaths: excluded,
       }));
 
-      const result = await this.engine.run({ scanId, targetUrl, policies, timeoutMs: PROFILES[intensity].requestTimeoutMs, intensity }, ac.signal);
+      const pending = PENDING_CREDENTIALS.get(scanId);
+      const result = await this.engine.run(
+        {
+          scanId, targetUrl, policies, timeoutMs: PROFILES[intensity].requestTimeoutMs, intensity,
+          loginUrl: pending?.loginUrl, credentials: pending?.credentials,
+        },
+        ac.signal,
+      );
       const rows = new Map<string, Prisma.FindingCreateManyInput>();
       for (const f of result.findings) {
         const fp = fingerprintOf(result.engine, assetId, f);
@@ -130,6 +143,7 @@ export class ScansService implements OnApplicationShutdown {
     } finally {
       clearTimeout(timer);
       this.controllers.delete(scanId);
+      PENDING_CREDENTIALS.delete(scanId);
     }
   }
 

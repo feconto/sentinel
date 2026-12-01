@@ -79,7 +79,20 @@ export interface Scan {
   profile: string;
   status: ScanStatus;
   error: string | null;
-  summary: { total: number; bySeverity: Record<string, number>; coverage?: { status?: number; requests?: number; pagesCrawled?: number; paramsTested?: number; modules?: string[]; limits?: string; moduleErrors?: Record<string, string> } } | null;
+  summary: {
+    total: number;
+    bySeverity: Record<string, number>;
+    coverage?: {
+      status?: number;
+      requests?: number;
+      pagesCrawled?: number;
+      paramsTested?: number;
+      modules?: string[];
+      limits?: string;
+      moduleErrors?: Record<string, string>;
+      auth?: { attempted: boolean; ok: boolean; username?: string; reason?: string };
+    };
+  } | null;
   createdAt: string;
   startedAt: string | null;
   finishedAt: string | null;
@@ -119,8 +132,8 @@ export const api = {
   addScope: (id: string, hostPattern: string, allowPrivate: boolean) =>
     apiFetch<Scope>(`/projects/${id}/scopes`, { method: "POST", json: { hostPattern, allowPrivate } }),
   scans: (projectId: string) => apiFetch<Page<Scan>>(`/projects/${projectId}/scans?pageSize=20`),
-  startScan: (projectId: string, url: string, profile: Intensity) =>
-    apiFetch<Scan>(`/projects/${projectId}/scans`, { method: "POST", json: { url, profile } }),
+  startScan: (projectId: string, url: string, profile: Intensity, loginUrl?: string, credentials?: string) =>
+    apiFetch<Scan>(`/projects/${projectId}/scans`, { method: "POST", json: { url, profile, loginUrl, credentials } }),
   intensities: () => apiFetch<IntensityInfo[]>("/scan-intensities"),
   scan: (id: string) => apiFetch<Scan>(`/scans/${id}`),
   findings: (id: string) => apiFetch<Page<Finding>>(`/scans/${id}/findings?pageSize=100`),

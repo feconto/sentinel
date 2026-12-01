@@ -1,4 +1,5 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
+import { attemptLogin, Credential } from './auth-login';
 import { createClient, HttpClient } from './http-client';
 import { Intensity, PROFILES } from './intensity';
 import { analyzePassive } from './passive-rules';
@@ -10,23 +11,55 @@ import {
 
 export interface AuditContext extends ScanContext {
   intensity: Intensity;
+  /** URL de la pagina de login. Si se omite, se intenta con la pagina de inicio. */
+  loginUrl?: string;
+  credentials?: Credential[];
   /** Para pruebas: reemplaza el cliente real. */
   httpOverride?: HttpClient;
+}
+
+export interface AuthCoverage {
+  attempted: boolean;
+  ok: boolean;
+  username?: string;
+  reason?: string;
 }
 
 /** Motor propio: orquesta los modulos activos segun la intensidad elegida. */
 @Injectable()
 export class WebAuditEngine {
+  private readonly log = new Logger('WebAuditEngine');
   readonly id = 'sentinel-web-audit';
-  readonly version = '0.2.0';
+  readonly version = '0.3.0';
 
   async run(ctx: AuditContext, signal: AbortSignal): Promise<EngineResult> {
     const profile = PROFILES[ctx.intensity];
     const raw =
       ctx.httpOverride ??
       createClient({ policies: ctx.policies, timeoutMs: Math.min(ctx.timeoutMs, profile.requestTimeoutMs), signal });
-    const http = budgeted(raw, profile, signal);
+    let http = budgeted(raw, profile, signal);
     const start = new URL(ctx.targetUrl);
+
+    let authCoverage: AuthCoverage = { attempted: false, ok: false };
+    if (ctx.credentials?.length) {
+      authCoverage.attempted = true;
+      const loginUrl = ctx.loginUrl ?? start.toString();
+      try {
+        const attempt = await attemptLogin(http, loginUrl, ctx.credentials, start.toString());
+        authCoverage = { attempted: true, ok: attempt.ok, username: attempt.username || undefined, reason: attempt.reason };
+        if (attempt.ok && attempt.jar) {
+          const jar = attempt.jar;
+          const authed = http;
+          http = (req) => authed({ ...req, headers: jar.apply(req.headers) });
+          this.log.log(`scan ${ctx.scanId}: logged in as ${attempt.username}`);
+        } else {
+          this.log.warn(`scan ${ctx.scanId}: login failed (${attempt.reason})`);
+        }
+      } catch (e) {
+        if (e instanceof ScopeViolation) throw e;
+        authCoverage.reason = `login_error: ${(e as Error).message.slice(0, 120)}`;
+      }
+    }
     const env: Env = {
       http, profile, start, signal, findings: [], aggressive: ctx.intensity === 'aggressive',
       coverage: { pages: [], forms: 0, paramsTested: 0, skippedOutOfScope: 0, moduleErrors: {} },
@@ -72,6 +105,7 @@ export class WebAuditEngine {
       findings: env.findings,
       coverage: {
         intensity: ctx.intensity,
+        auth: authCoverage,
         modules: profile.modules,
         requests: 'count' in raw ? (raw as { count: () => number }).count() : undefined,
         pagesCrawled: env.coverage.pages.length,
