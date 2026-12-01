@@ -29,6 +29,8 @@ services:
   sentinel-redis:
     image: redis:7-alpine
     profiles: ["core"]
+    # Corre directo como usuario redis (999): con cap_drop ALL el entrypoint no puede bajar privilegios.
+    user: "999:1000"
     command: ["redis-server", "--appendonly", "yes", "--maxmemory", "96mb", "--maxmemory-policy", "noeviction"]
     ports:
       - "127.0.0.1:6379:6379"

@@ -9,3 +9,4 @@ coverage/
 deploy/certs/
 evidence/
 .DS_Store
+logs/
