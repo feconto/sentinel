@@ -53,6 +53,26 @@ describe('analyzePassive', () => {
   });
 });
 
+describe('createClient strips URL fragments', () => {
+  it('never sends the "#..." part to the real transport (it would land in the query DVWA sees)', async () => {
+    const wm = require('./http-client') as typeof import('./http-client');
+    let seenUrl: URL | undefined;
+    const client = wm.createClient({
+      policies: [{ allowedHostPatterns: ['x'], allowPrivate: true }],
+      timeoutMs: 1000,
+      signal: new AbortController().signal,
+      resolver: async () => ['93.184.216.34'],
+      transport: async (url) => {
+        seenUrl = url;
+        return { status: 200, headers: {}, body: '' };
+      },
+    });
+    await client({ url: 'http://x/sqli/?id=1#' });
+    expect(seenUrl?.hash).toBe('');
+    expect(seenUrl?.toString()).toBe('http://x/sqli/?id=1');
+  });
+});
+
 describe('fetchWithinScope', () => {
   it('pins the validated IP and follows in-scope redirects', async () => {
     const calls: Array<[string, string]> = [];
@@ -113,10 +133,67 @@ describe('crawl probeTargets', () => {
     const st = await wm.crawl(env as never);
     expect(st.probeTargets).toEqual(
       expect.arrayContaining([
-        { action: 'http://x/x', method: 'get', params: { a: '1' } },
-        { action: 'http://x/f', method: 'post', params: { n1: 'test', n2: 'test' } },
+        { action: 'http://x/x', method: 'get', params: { a: '1' }, skipFields: undefined },
+        { action: 'http://x/f', method: 'post', params: { n1: 'test', n2: 'test' }, skipFields: [] },
       ]),
     );
+  });
+
+  it('strips a bare "#" form action, never leaving a fragment in the probe URL (DVWA uses action="#")', async () => {
+    const wm = await import('./web-modules');
+    const html = `<form action="#" method="get"><input name="id" value=""><input type="hidden" name="user_token" value="tok-123"><input type="submit" name="Submit" value="Submit"></form>`;
+    const forms = wm.extractForms(html, 'http://host.docker.internal:4280/vulnerabilities/sqli/');
+    expect(forms).toEqual([
+      {
+        action: 'http://host.docker.internal:4280/vulnerabilities/sqli/',
+        method: 'get',
+        fields: ['id', 'user_token', 'Submit'],
+        fieldValues: { id: '', user_token: 'tok-123', Submit: 'Submit' },
+        submitFields: ['Submit'],
+      },
+    ]);
+  });
+
+  it('never visits a logout link found while crawling (it would kill the session for every page that follows)', async () => {
+    const wm = await import('./web-modules');
+    const visited: string[] = [];
+    const pages: Record<string, string> = {
+      'http://x/': '<a href="/vulnerabilities/sqli/">sqli</a><a href="/logout.php">Logout</a>',
+      'http://x/vulnerabilities/sqli/': '<form action="#" method="get"><input name="id"><input type="submit" name="Submit" value="Submit"></form>',
+    };
+    const http = async (req: { url: string }) => {
+      visited.push(req.url);
+      const body = pages[req.url] ?? '';
+      return { url: req.url, status: body ? 200 : 404, headers: { 'content-type': 'text/html' }, body };
+    };
+    const env = {
+      http, profile: { maxPages: 10, maxDepth: 2 } as never, start: new URL('http://x/'),
+      signal: new AbortController().signal, findings: [], aggressive: false,
+      coverage: { pages: [], forms: 0, paramsTested: 0, skippedOutOfScope: 0, moduleErrors: {} },
+    };
+    await wm.crawl(env as never);
+    expect(visited).not.toContain('http://x/logout.php');
+    expect(visited).toContain('http://x/vulnerabilities/sqli/');
+  });
+
+  it('keeps the submit button name/value in probeTargets params but marks it as skipFields (DVWA requires Submit=Submit to run the query)', async () => {
+    const wm = await import('./web-modules');
+    const pages: Record<string, string> = {
+      'http://x/': '<form action="/sqli/" method="get"><input name="id"><input type="submit" name="Submit" value="Submit"></form>',
+    };
+    const http = async (req: { url: string }) => {
+      const body = pages[req.url] ?? '';
+      return { url: req.url, status: body ? 200 : 404, headers: { 'content-type': 'text/html' }, body };
+    };
+    const env = {
+      http, profile: { maxPages: 10, maxDepth: 1 } as never, start: new URL('http://x/'),
+      signal: new AbortController().signal, findings: [], aggressive: false,
+      coverage: { pages: [], forms: 0, paramsTested: 0, skippedOutOfScope: 0, moduleErrors: {} },
+    };
+    const st = await wm.crawl(env as never);
+    expect(st.probeTargets).toEqual([
+      { action: 'http://x/sqli/', method: 'get', params: { id: 'test', Submit: 'Submit' }, skipFields: ['Submit'] },
+    ]);
   });
 });
 

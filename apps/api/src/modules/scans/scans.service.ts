@@ -113,6 +113,7 @@ export class ScansService implements OnApplicationShutdown {
         {
           scanId, targetUrl, policies, timeoutMs: PROFILES[intensity].requestTimeoutMs, intensity,
           loginUrl: pending?.loginUrl, credentials: pending?.credentials,
+          postLoginSetup: this.labPostLoginSetup(targetUrl, pending?.loginUrl),
         },
         ac.signal,
       );
@@ -145,6 +146,24 @@ export class ScansService implements OnApplicationShutdown {
       this.controllers.delete(scanId);
       PENDING_CREDENTIALS.delete(scanId);
     }
+  }
+
+  /**
+   * Solo para el laboratorio DVWA (variable de entorno LAB_DVWA_HOST), nunca para un objetivo
+   * real: DVWA guarda su nivel de seguridad por sesion, no por cuenta, asi que cada login
+   * nuevo del escaner lo reinicia a "impossible" y nunca encontraria nada. Fuera de ese
+   * laboratorio esto no hace nada.
+   */
+  private labPostLoginSetup(targetUrl: string, loginUrl?: string) {
+    const labHost = process.env.LAB_DVWA_HOST;
+    if (!labHost || !loginUrl) return undefined;
+    const u = new URL(targetUrl);
+    if (u.host !== labHost) return undefined;
+    return {
+      formUrl: `${u.protocol}//${u.host}/security.php`,
+      fields: { security: 'low', seclev_submit: 'Submit' },
+      tokenField: 'user_token',
+    };
   }
 
   async list(ctx: Ctx, projectId: string, page: number, pageSize: number): Promise<Page<unknown>> {

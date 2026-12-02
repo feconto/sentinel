@@ -84,7 +84,12 @@ export function createClient(o: ClientOptions): HttpClient & { count: () => numb
     const v = await validateAny(req.url, o.policies, o.resolver);
     if ('reason' in v) throw new ScopeViolation(v.reason, req.url);
     n += 1;
-    const r = await transport(new URL(req.url), v.ip, req, o.timeoutMs, o.signal);
+    // El fragmento ('#...') nunca forma parte de una peticion HTTP real: un navegador lo
+    // recorta antes de mandar, pero node:http lo manda tal cual si viene en la URL, lo que
+    // contamina la query que el servidor ve (p. ej. "?id=1#" en vez de "?id=1").
+    const clean = new URL(req.url);
+    clean.hash = '';
+    const r = await transport(clean, v.ip, req, o.timeoutMs, o.signal);
     return { url: req.url, ...r };
   };
   return Object.assign(fn, { count: () => n });

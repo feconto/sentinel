@@ -67,6 +67,10 @@ export interface Form {
   action: string;
   method: string;
   fields: string[];
+  /** Valor real de cada campo tal como viene en el HTML (crucial para tokens anti-CSRF). */
+  fieldValues: Record<string, string>;
+  /** Nombres de botones submit: se mandan con el formulario, nunca se atacan. */
+  submitFields: string[];
 }
 /** Un punto de entrada a sondear: una URL con query (GET) o un formulario (GET/POST). */
 export interface ProbeTarget {
@@ -74,6 +78,8 @@ export interface ProbeTarget {
   method: 'get' | 'post';
   /** nombre de campo -> valor base a partir del cual se prueba. */
   params: Record<string, string>;
+  /** Campos que nunca se atacan: van en cada envio con su valor fijo (botones submit, token CSRF). */
+  skipFields?: string[];
 }
 export interface CrawlState {
   pages: Map<string, HttpResult>;
@@ -95,15 +101,40 @@ export function extractLinks(html: string, base: string): string[] {
   return [...out];
 }
 
+function attrValue(tag: string, name: string): string | undefined {
+  const m = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i').exec(tag);
+  return m?.[1] ?? m?.[2];
+}
+
 export function extractForms(html: string, base: string): Form[] {
   const forms: Form[] = [];
   for (const m of html.matchAll(/<form\b([^>]*)>([\s\S]*?)<\/form>/gi)) {
     const attrs = m[1];
     const action = /action\s*=\s*["']([^"']*)["']/i.exec(attrs)?.[1] ?? '';
     const method = (/method\s*=\s*["']([^"']*)["']/i.exec(attrs)?.[1] ?? 'get').toLowerCase();
-    const fields = [...m[2].matchAll(/<(?:input|textarea|select)\b[^>]*\bname\s*=\s*["']([^"']+)["']/gi)].map((x) => x[1]);
+    const fields: string[] = [];
+    const submitFields: string[] = [];
+    // Valor REAL de cada campo (clave para tokens anti-CSRF: 'test' los invalidaria y
+    // la app rechazaria el envio entero antes de llegar a ejecutar nada vulnerable).
+    const fieldValues: Record<string, string> = {};
+    for (const f of m[2].matchAll(/<(input|textarea|select)\b([^>]*)>/gi)) {
+      const tag = f[1].toLowerCase();
+      const a = f[2];
+      const name = attrValue(a, 'name');
+      if (!name) continue;
+      const type = (attrValue(a, 'type') ?? (tag === 'input' ? 'text' : tag)).toLowerCase();
+      if (type === 'button' || type === 'reset' || type === 'image') continue;
+      // El boton submit SI se manda como campo normal: muchas apps (DVWA incluida) exigen
+      // su nombre/valor en la peticion para ejecutar la logica del formulario. Nunca se
+      // ataca (no tiene sentido mandarle payloads), pero su valor fijo va en cada envio.
+      fields.push(name);
+      fieldValues[name] = attrValue(a, 'value') ?? '';
+      if (type === 'submit') submitFields.push(name);
+    }
     try {
-      forms.push({ action: new URL(action || base, base).toString(), method, fields: [...new Set(fields)] });
+      const resolved = new URL(action || base, base);
+      resolved.hash = ''; // '#' nunca debe mandarse en la peticion real; Node si lo manda tal cual
+      forms.push({ action: resolved.toString(), method, fields: [...new Set(fields)], fieldValues, submitFields });
     } catch {
       /* accion invalida */
     }
@@ -112,21 +143,26 @@ export function extractForms(html: string, base: string): Form[] {
 }
 
 const STATIC_EXT = /\.(?:png|jpe?g|gif|svg|ico|css|woff2?|ttf|eot|map|mp4|mp3|pdf|zip|gz)(?:\?|$)/i;
+// Un escaneo autenticado NUNCA debe seguir un enlace que cierre la sesion: perderla a
+// mitad del rastreo invalida todo lo que viene despues (DVWA tiene justo este enlace en
+// su menu). "signout" cubre variantes comunes (sign-out, sign_out via la barra invertida \-).
+const LOGOUT_PATH = /\b(log[-_]?out|sign[-_]?out)\b/i;
 
 export async function crawl(env: Env): Promise<CrawlState> {
   const st: CrawlState = { pages: new Map(), forms: [], probeTargets: [] };
   const queue: Array<{ url: string; depth: number }> = [{ url: env.start.toString(), depth: 0 }];
   const seen = new Set<string>([env.start.toString()]);
   const seenTargets = new Set<string>();
-  const addTarget = (action: string, method: 'get' | 'post', params: Record<string, string>) => {
+  const addTarget = (action: string, method: 'get' | 'post', params: Record<string, string>, skipFields?: string[]) => {
     const key = `${method} ${action}?${Object.keys(params).sort().join(',')}`;
     if (seenTargets.has(key)) return;
     seenTargets.add(key);
-    st.probeTargets.push({ action, method, params });
+    st.probeTargets.push({ action, method, params, skipFields });
   };
 
   while (queue.length && st.pages.size < env.profile.maxPages) {
     const { url, depth } = queue.shift()!;
+    if (LOGOUT_PATH.test(new URL(url).pathname)) continue; // nunca visitar logout: mataria la sesion para todo lo que sigue
     const r = await tryGet(env, url);
     if (!r || r.status >= 400 || !isHtml(r)) continue;
     st.pages.set(url, r);
@@ -134,13 +170,16 @@ export async function crawl(env: Env): Promise<CrawlState> {
     for (const f of extractForms(r.body, url)) {
       st.forms.push(f);
       if (f.fields.length === 0) continue;
-      const params = Object.fromEntries(f.fields.map((name) => [name, 'test']));
-      addTarget(f.action, f.method === 'post' ? 'post' : 'get', params);
+      // Campos de texto normales arrancan en 'test'; los que ya traen un valor del HTML
+      // (tokens anti-CSRF, campos ocultos con un id, etc.) conservan ESE valor como base,
+      // para no invalidar el envio del formulario antes de siquiera probar nada.
+      const params = Object.fromEntries(f.fields.map((name) => [name, f.fieldValues[name] || 'test']));
+      addTarget(f.action, f.method === 'post' ? 'post' : 'get', params, f.submitFields);
     }
     if (depth >= env.profile.maxDepth) continue;
     for (const l of extractLinks(r.body, url)) {
       const u = new URL(l);
-      if (u.host !== env.start.host || STATIC_EXT.test(u.pathname) || seen.has(l)) continue;
+      if (u.host !== env.start.host || STATIC_EXT.test(u.pathname) || seen.has(l) || LOGOUT_PATH.test(u.pathname)) continue;
       seen.add(l);
       if (u.search) {
         const params: Record<string, string> = {};
@@ -326,6 +365,23 @@ const CMD_MARK = () => `sntlcmd${randomBytes(4).toString('hex')}`;
 const SSTI_PAYLOADS = ['{{7*7}}', '${7*7}', '<%= 7*7 %>', '#{7*7}'];
 
 /** Envia una peticion probando el campo `name` con `value`, dejando los demas en su valor base. */
+// Nombres tipicos de token anti-CSRF. DVWA (user_token) y otras apps los renuevan por
+// pagina o por envio; sin releerlos justo antes de enviar, el formulario se rechaza por
+// token vencido ANTES de llegar a probar nada, dando un falso "no vulnerable".
+const CSRF_FIELD = /^(csrf|csrf_token|_csrf|_token|user_token|authenticity_token|csrfmiddlewaretoken)$/i;
+
+/** Si el formulario tiene un campo de token, trae una pagina fresca y devuelve su valor actual. */
+async function freshCsrfToken(env: Env, t: ProbeTarget): Promise<Record<string, string>> {
+  const tokenField = Object.keys(t.params).find((k) => CSRF_FIELD.test(k));
+  if (!tokenField) return {};
+  // La pagina que sirve el formulario (sin query ni payload) es la fuente del token actual.
+  const page = await tryGet(env, t.action);
+  if (!page) return {};
+  const m = new RegExp(`name=['"]${tokenField}['"][^>]*value=['"]([^'"]+)['"]`, 'i').exec(page.body)
+    ?? new RegExp(`value=['"]([^'"]+)['"][^>]*name=['"]${tokenField}['"]`, 'i').exec(page.body);
+  return m ? { [tokenField]: m[1] } : {};
+}
+
 async function probeOnce(env: Env, t: ProbeTarget, name: string, value: string): Promise<HttpResult | null> {
   const params = { ...t.params, [name]: value };
   if (t.method === 'get') {
@@ -341,18 +397,31 @@ export async function parameterProbes(env: Env, st: CrawlState): Promise<void> {
   let tested = 0;
   const max = env.profile.maxParamProbes;
   for (const t of st.probeTargets) {
+    const tokenField = Object.keys(t.params).find((k) => CSRF_FIELD.test(k));
+    const skip = new Set(t.skipFields ?? []);
+    // Si el formulario tiene token anti-CSRF, cada envio real pide una pagina fresca justo
+    // antes y usa su token: algunos backends (DVWA) invalidan el token en cada envio, asi
+    // que reusar el que se vio al rastrear rechazaria toda la prueba antes de ejecutarla.
+    const send = tokenField
+      ? async (name: string, value: string) => {
+          Object.assign(t.params, await freshCsrfToken(env, t));
+          return probeOnce(env, t, name, value);
+        }
+      : (name: string, value: string) => probeOnce(env, t, name, value);
+
     for (const name of Object.keys(t.params)) {
       if (tested >= max) return;
       tested += 1;
       env.coverage.paramsTested = tested;
-      const baseline = await probeOnce(env, t, name, t.params[name]);
+      if (name === tokenField || skip.has(name)) continue; // token CSRF y botones submit: van fijos, nunca se atacan
+      const baseline = await send(name, t.params[name]);
       if (!baseline) continue;
 
       if (mods.has('reflected-xss')) {
         const mark = `sntl${randomBytes(4).toString('hex')}`;
         const payloads = [`${mark}"'<x>`, ...(env.aggressive ? [`"><${mark}>`] : [])];
         for (const p of payloads) {
-          const r = await probeOnce(env, t, name, p);
+          const r = await send(name, p);
           if (r && isHtml(r) && r.body.includes(p)) {
             add(env, {
               ruleId: 'xss.reflected', title: `XSS reflejado probable en parametro "${name}" (${t.method.toUpperCase()})`,
@@ -369,7 +438,7 @@ export async function parameterProbes(env: Env, st: CrawlState): Promise<void> {
       if (mods.has('sql-injection-error')) {
         const payloads = ["'", ...(env.aggressive ? ['"', '\\', "')"] : [])];
         for (const p of payloads) {
-          const r = await probeOnce(env, t, name, `${t.params[name]}${p}`);
+          const r = await send(name, `${t.params[name]}${p}`);
           if (r && SQL_ERRORS.test(r.body) && !SQL_ERRORS.test(baseline.body)) {
             const m = SQL_ERRORS.exec(r.body)!;
             add(env, {
@@ -386,7 +455,7 @@ export async function parameterProbes(env: Env, st: CrawlState): Promise<void> {
 
       if (mods.has('open-redirect') && t.method === 'get' && REDIRECT_PARAMS.test(name)) {
         const target = 'https://sentinel-redirect.invalid/x';
-        const r = await probeOnce(env, t, name, target);
+        const r = await send(name, target);
         const loc = String(r?.headers.location ?? '');
         if (r && r.status >= 300 && r.status < 400 && loc.startsWith(target)) {
           add(env, {
@@ -406,12 +475,12 @@ export async function parameterProbes(env: Env, st: CrawlState): Promise<void> {
         // real es si el payload CON ; | ` deja el marcador SOLO (la salida de un "echo"
         // real), en vez de dejar tambien los metacaracteres del payload junto a el, que es
         // lo que pasa cuando el servidor solo refleja texto sin ejecutar nada.
-        const control = await probeOnce(env, t, name, `${t.params[name]}${mark}`);
+        const control = await send(name, `${t.params[name]}${mark}`);
         const controlReflectsPayloadWhole = control ? control.body.includes(`${t.params[name]}${mark}`) : false;
         const payloads = [`;echo ${mark};`, `|echo ${mark}`, `` + '`echo ' + mark + '`', ...(env.aggressive ? [`$(echo ${mark})`, `&& echo ${mark} &&`] : [])];
         for (const p of payloads) {
           const sent = `${t.params[name]}${p}`;
-          const r = await probeOnce(env, t, name, sent);
+          const r = await send(name, sent);
           if (!r || !r.body.includes(mark) || baseline.body.includes(mark)) continue;
           // Si el cuerpo entero enviado (con los metacaracteres) sigue presente tal cual,
           // es reflejo literal: el servidor no interpreto nada, solo mostro lo que mandamos.
@@ -429,7 +498,7 @@ export async function parameterProbes(env: Env, st: CrawlState): Promise<void> {
 
       if (mods.has('ssti')) {
         for (const p of SSTI_PAYLOADS) {
-          const r = await probeOnce(env, t, name, p);
+          const r = await send(name, p);
           // Si "49" aparece pero el payload en si tambien sigue completo en el cuerpo
           // (p. ej. "{{7*7}}" sin cambios), es reflejo literal, no evaluacion: se descarta.
           if (r && isHtml(r) && r.body.includes('49') && !r.body.includes(p) && !baseline.body.includes('49')) {

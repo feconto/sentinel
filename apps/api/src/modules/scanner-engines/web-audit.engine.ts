@@ -1,5 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { attemptLogin, Credential } from './auth-login';
+import { attemptLogin, CookieJar, Credential } from './auth-login';
 import { createClient, HttpClient } from './http-client';
 import { Intensity, PROFILES } from './intensity';
 import { analyzePassive } from './passive-rules';
@@ -14,6 +14,15 @@ export interface AuditContext extends ScanContext {
   /** URL de la pagina de login. Si se omite, se intenta con la pagina de inicio. */
   loginUrl?: string;
   credentials?: Credential[];
+  /**
+   * Un paso extra a correr justo despues de un login exitoso, con la misma sesion
+   * autenticada: GET a `formUrl`, saca el valor del campo oculto `tokenField` (si
+   * existe) con el mismo parser de formularios del login, y hace POST a `formUrl`
+   * con `fields` mas ese token. Util para apps de laboratorio que exigen un paso de
+   * configuracion ademas del login (p. ej. DVWA fija su nivel de seguridad por
+   * sesion, no por cuenta). Nunca se usa para mandar credenciales nuevas.
+   */
+  postLoginSetup?: { formUrl: string; fields: Record<string, string>; tokenField?: string };
   /** Para pruebas: reemplaza el cliente real. */
   httpOverride?: HttpClient;
 }
@@ -31,6 +40,31 @@ export class WebAuditEngine {
   private readonly log = new Logger('WebAuditEngine');
   readonly id = 'sentinel-web-audit';
   readonly version = '0.3.0';
+
+  private async runPostLoginSetup(
+    http: HttpClient,
+    jar: CookieJar,
+    setup: NonNullable<AuditContext['postLoginSetup']>,
+    scanId: string,
+  ): Promise<void> {
+    try {
+      const fields = { ...setup.fields };
+      if (setup.tokenField) {
+        const page = await http({ url: setup.formUrl });
+        jar.absorb(page);
+        const m = new RegExp(`name=['"]${setup.tokenField}['"]\\s+value=['"]([^'"]+)['"]`, 'i').exec(page.body);
+        if (m) fields[setup.tokenField] = m[1];
+      }
+      const submit = await http({ url: setup.formUrl, method: 'POST', body: new URLSearchParams(fields).toString() });
+      // La cookie que este paso fija (p. ej. el nivel de seguridad de DVWA) debe quedar
+      // en el jar para que el resto del escaneo la siga mandando; sin esto, el servidor
+      // responde 200/302 "exitoso" pero el ajuste nunca aplica a las peticiones siguientes.
+      jar.absorb(submit);
+      this.log.log(`scan ${scanId}: post-login setup done (${setup.formUrl})`);
+    } catch (e) {
+      this.log.warn(`scan ${scanId}: post-login setup failed: ${(e as Error).message.slice(0, 120)}`);
+    }
+  }
 
   async run(ctx: AuditContext, signal: AbortSignal): Promise<EngineResult> {
     const profile = PROFILES[ctx.intensity];
@@ -52,12 +86,21 @@ export class WebAuditEngine {
           const authed = http;
           http = (req) => authed({ ...req, headers: jar.apply(req.headers) });
           this.log.log(`scan ${ctx.scanId}: logged in as ${attempt.username}`);
+          if (ctx.postLoginSetup) {
+            await this.runPostLoginSetup(http, jar, ctx.postLoginSetup, ctx.scanId);
+          }
         } else {
           this.log.warn(`scan ${ctx.scanId}: login failed (${attempt.reason})`);
         }
       } catch (e) {
         if (e instanceof ScopeViolation) throw e;
-        authCoverage.reason = `login_error: ${(e as Error).message.slice(0, 120)}`;
+        if (e instanceof BudgetExceeded) {
+          // El presupuesto del nivel elegido es muy chico para login + rastreo; se reporta
+          // como fallo de login, no se rompe el escaneo entero.
+          authCoverage.reason = 'login_error: request budget exhausted during login';
+        } else {
+          authCoverage.reason = `login_error: ${(e as Error).message.slice(0, 120)}`;
+        }
       }
     }
     const env: Env = {
