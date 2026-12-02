@@ -16,8 +16,13 @@ import { ProjectsService } from '../projects/projects.service';
 import { parseCredentials } from '../scanner-engines/auth-login';
 import { INTENSITIES, Intensity, isIntensity, PROFILES } from '../scanner-engines/intensity';
 import { WebAuditEngine } from '../scanner-engines/web-audit.engine';
+import { NucleiEngine } from '../scanner-engines/nuclei.engine';
+import { DalfoxEngine } from '../scanner-engines/dalfox.engine';
 import { ScopeViolation } from '../scanner-engines/pinned-http';
-import { NormalizedFinding } from '../scanner-engines/scanner-engine';
+import { EngineResult, NormalizedFinding } from '../scanner-engines/scanner-engine';
+
+/** Motores de terceros: sus hallazgos nunca entran como 'detected' sin pasar por revision. */
+const THIRD_PARTY_ENGINES = new Set(['nuclei', 'dalfox']);
 
 const MAX_CONCURRENT = 2;
 /** Credenciales en vuelo por escaneo, solo en memoria. Se borran al terminar. */
@@ -49,6 +54,8 @@ export class ScansService implements OnApplicationShutdown {
     private readonly projects: ProjectsService,
     private readonly audit: AuditSink,
     private readonly engine: WebAuditEngine,
+    private readonly nuclei: NucleiEngine,
+    private readonly dalfox: DalfoxEngine,
   ) {}
 
   async start(ctx: Ctx, projectId: string, url: string, profile: string, loginUrl?: string, credentialsText?: string) {
@@ -76,7 +83,11 @@ export class ScansService implements OnApplicationShutdown {
         assetId: asset.id,
         profile: intensity,
         requestedById: ctx.user.sub,
-        engines: [{ id: this.engine.id, version: this.engine.version, intensity }],
+        engines: [
+          { id: this.engine.id, version: this.engine.version, intensity },
+          { id: this.nuclei.id, version: this.nuclei.version, intensity },
+          { id: this.dalfox.id, version: this.dalfox.version, intensity },
+        ],
       },
     });
     const credentials = credentialsText ? parseCredentials(credentialsText) : [];
@@ -109,7 +120,7 @@ export class ScansService implements OnApplicationShutdown {
       }));
 
       const pending = PENDING_CREDENTIALS.get(scanId);
-      const result = await this.engine.run(
+      const webResult = await this.engine.run(
         {
           scanId, targetUrl, policies, timeoutMs: PROFILES[intensity].requestTimeoutMs, intensity,
           loginUrl: pending?.loginUrl, credentials: pending?.credentials,
@@ -117,15 +128,41 @@ export class ScansService implements OnApplicationShutdown {
         },
         ac.signal,
       );
+
+      // Motores de terceros: corren despues del propio, en secuencia (no en paralelo,
+      // para no saturar el objetivo del laboratorio con varios clientes a la vez). Un
+      // fallo de un motor de terceros (binario ausente, timeout) no debe tumbar el scan
+      // completo: se registra y se sigue con los demas resultados.
+      const thirdPartyResults: EngineResult[] = [];
+      for (const [name, run] of [
+        ['nuclei', () => this.nuclei.run({ scanId, targetUrl, policies, timeoutMs: PROFILES[intensity].requestTimeoutMs, intensity }, ac.signal)],
+        ['dalfox', () => this.dalfox.run({ scanId, targetUrl, policies, timeoutMs: PROFILES[intensity].requestTimeoutMs, intensity }, ac.signal)],
+      ] as const) {
+        try {
+          thirdPartyResults.push(await run());
+        } catch (e) {
+          if (e instanceof ScopeViolation) throw e;
+          if (ac.signal.aborted) throw e;
+          this.log.warn(`scan ${scanId}: motor de terceros '${name}' fallo: ${safeError(e)}`);
+        }
+      }
+
+      const allResults = [webResult, ...thirdPartyResults];
       const rows = new Map<string, Prisma.FindingCreateManyInput>();
-      for (const f of result.findings) {
-        const fp = fingerprintOf(result.engine, assetId, f);
-        rows.set(fp, {
-          scanId, assetId, fingerprint: fp, engine: result.engine, ruleId: f.ruleId, title: f.title,
-          description: f.description, severity: f.severity, cwe: f.cwe ?? null, owasp: f.owasp ?? null,
-          endpoint: f.endpoint, parameter: f.parameter ?? null, evidence: f.evidence as Prisma.InputJsonValue,
-          remediation: f.remediation ?? null,
-        });
+      for (const result of allResults) {
+        const isThirdParty = THIRD_PARTY_ENGINES.has(result.engine);
+        for (const f of result.findings) {
+          const fp = fingerprintOf(result.engine, assetId, f);
+          rows.set(fp, {
+            scanId, assetId, fingerprint: fp, engine: result.engine, ruleId: f.ruleId, title: f.title,
+            description: f.description, severity: f.severity, cwe: f.cwe ?? null, owasp: f.owasp ?? null,
+            endpoint: f.endpoint, parameter: f.parameter ?? null, evidence: f.evidence as Prisma.InputJsonValue,
+            remediation: f.remediation ?? null,
+            // Un motor de terceros puede dar falsos positivos: nunca entra como 'detected'
+            // a secas, siempre pide verificacion humana antes de confirmarse.
+            ...(isThirdParty ? { status: 'needs_verification' as const } : {}),
+          });
+        }
       }
       await this.db.finding.createMany({ data: [...rows.values()], skipDuplicates: true });
       const bySeverity: Record<string, number> = {};
@@ -134,7 +171,11 @@ export class ScansService implements OnApplicationShutdown {
         where: { id: scanId },
         data: {
           status: 'completed', finishedAt: new Date(),
-          summary: { total: rows.size, bySeverity, coverage: result.coverage } as Prisma.InputJsonValue,
+          summary: {
+            total: rows.size, bySeverity,
+            coverage: Object.fromEntries(allResults.map((r) => [r.engine, r.coverage])),
+            enginesRan: allResults.map((r) => r.engine),
+          } as Prisma.InputJsonValue,
         },
       });
     } catch (e) {

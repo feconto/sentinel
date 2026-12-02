@@ -1,13 +1,16 @@
 # SENTINEL API (NestJS). Contexto de build: raiz del repo.
-# Nuclei se copia del binario oficial: nunca se monta el socket de Docker en este
-# contenedor, Nuclei corre como proceso hijo del propio API, sin privilegios extra.
+# Nuclei y Dalfox se copian de sus binarios oficiales: nunca se monta el socket de
+# Docker en este contenedor, ambos corren como procesos hijos del propio API, sin
+# privilegios extra.
 FROM projectdiscovery/nuclei:latest AS nuclei
+FROM hahwul/dalfox:latest AS dalfox
 
 FROM node:22-bookworm-slim
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends openssl ca-certificates \
   && rm -rf /var/lib/apt/lists/*
 COPY --from=nuclei /usr/local/bin/nuclei /usr/local/bin/nuclei
+COPY --from=dalfox /app/dalfox /usr/local/bin/dalfox
 # CA corporativa opcional (proxy TLS). El glob evita fallar si no existe.
 COPY apps/api/package.json apps/api/package-lock.json deploy/certs* /tmp/build/
 ENV NODE_EXTRA_CA_CERTS=/tmp/build/corporate-ca.pem
