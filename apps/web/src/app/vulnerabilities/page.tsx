@@ -81,7 +81,23 @@ export default function VulnerabilitiesPage() {
                     <Link className="text-xs text-cyan-400 underline" href={`/scans/${f.scan.id}`}>
                       {f.scan.project.name}
                     </Link>
-                    <span className="text-xs text-slate-500">{f.asset.baseUrl}</span>
+                  </div>
+                  <div className="mt-2 flex flex-wrap items-center gap-2 rounded bg-slate-900 px-2 py-1.5">
+                    <span className="text-xs font-semibold uppercase text-slate-500">URL:</span>
+                    <a
+                      href={f.endpoint}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="break-all font-mono text-sm text-cyan-300 underline hover:text-cyan-200"
+                      title="Abrir la URL exacta del hallazgo en una pestana nueva"
+                    >
+                      {f.endpoint}
+                    </a>
+                    {f.parameter && (
+                      <span className="rounded bg-amber-500/15 px-2 py-0.5 text-xs text-amber-300">
+                        parametro: {f.parameter}
+                      </span>
+                    )}
                   </div>
                   <div className="mt-2 flex flex-wrap items-center gap-2">
                     <span className="text-xs text-slate-500">{f.cwe} {f.owasp}</span>

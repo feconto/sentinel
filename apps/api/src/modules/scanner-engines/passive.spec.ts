@@ -93,6 +93,33 @@ describe('fetchWithinScope', () => {
   });
 });
 
+describe('crawl probeTargets', () => {
+  it('turns GET query links and POST forms into probe targets, deduped by action+field set', async () => {
+    const wm = await import('./web-modules');
+    const pages: Record<string, string> = {
+      'http://x/': '<a href="/x?a=1">a</a><form action="/f" method="post"><input name="n1"><input name="n2"></form>',
+    };
+    const calls: string[] = [];
+    const http = async (req: { url: string; method?: string }) => {
+      calls.push(`${req.method ?? 'GET'} ${req.url}`);
+      const body = pages[req.url] ?? '';
+      return { url: req.url, status: body ? 200 : 404, headers: { 'content-type': 'text/html' }, body };
+    };
+    const env = {
+      http, profile: { maxPages: 10, maxDepth: 1 } as never, start: new URL('http://x/'),
+      signal: new AbortController().signal, findings: [], aggressive: false,
+      coverage: { pages: [], forms: 0, paramsTested: 0, skippedOutOfScope: 0, moduleErrors: {} },
+    };
+    const st = await wm.crawl(env as never);
+    expect(st.probeTargets).toEqual(
+      expect.arrayContaining([
+        { action: 'http://x/x', method: 'get', params: { a: '1' } },
+        { action: 'http://x/f', method: 'post', params: { n1: 'test', n2: 'test' } },
+      ]),
+    );
+  });
+});
+
 describe('fingerprintOf', () => {
   const base = { title: 't', description: 'd', severity: 'low' as const, evidence: {} };
   it('is stable and distinguishes endpoint and parameter', () => {

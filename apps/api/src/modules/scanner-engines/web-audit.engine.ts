@@ -85,7 +85,7 @@ export class WebAuditEngine {
       }
     };
 
-    let state: CrawlState = { pages: new Map([[start.toString(), first]]), forms: [], paramUrls: new Map() };
+    let state: CrawlState = { pages: new Map([[start.toString(), first]]), forms: [], probeTargets: [] };
     if (mods.has('crawler')) {
       await run('crawler', async () => {
         state = await crawl(env);
@@ -95,7 +95,10 @@ export class WebAuditEngine {
     if (mods.has('sensitive-paths')) await run('sensitive-paths', () => sensitivePaths(env));
     if (mods.has('http-methods')) await run('http-methods', () => httpMethods(env));
     if (mods.has('cors')) await run('cors', () => cors(env));
-    if (mods.has('reflected-xss') || mods.has('sql-injection-error') || mods.has('open-redirect')) {
+    if (
+      mods.has('reflected-xss') || mods.has('sql-injection-error') || mods.has('open-redirect') ||
+      mods.has('command-injection') || mods.has('ssti')
+    ) {
       await run('parameter-probes', () => parameterProbes(env, state));
     }
 
@@ -115,7 +118,7 @@ export class WebAuditEngine {
         skippedOutOfScope: env.coverage.skippedOutOfScope,
         moduleErrors: env.coverage.moduleErrors,
         status: first.status,
-        limits: 'Solo GET/HEAD/OPTIONS/TRACE. Formularios POST, rutas con login y contenido por JavaScript no se prueban.',
+        limits: 'GET/HEAD/OPTIONS/TRACE y formularios POST con campos simples. Contenido generado por JavaScript y subida de archivos no se prueban.',
       },
     };
   }

@@ -15,7 +15,9 @@ export type ModuleId =
   | 'error-disclosure'
   | 'reflected-xss'
   | 'sql-injection-error'
-  | 'open-redirect';
+  | 'open-redirect'
+  | 'command-injection'
+  | 'ssti';
 
 export interface IntensityProfile {
   label: string;
@@ -51,23 +53,23 @@ export const PROFILES: Record<Intensity, IntensityProfile> = {
   },
   high: {
     label: 'Alto',
-    description: 'Agrega pruebas de XSS reflejado, SQLi por error y redireccion abierta sobre parametros y formularios.',
+    description: 'Agrega XSS reflejado, SQLi por error, redireccion abierta, inyeccion de comandos y SSTI sobre parametros y formularios GET/POST.',
     modules: [
       'headers', 'crawler', 'sensitive-paths', 'http-methods', 'cors', 'directory-listing', 'error-disclosure',
-      'reflected-xss', 'sql-injection-error', 'open-redirect',
+      'reflected-xss', 'sql-injection-error', 'open-redirect', 'command-injection', 'ssti',
     ],
-    maxPages: 80, maxDepth: 3, maxParamProbes: 40, pathListSize: 60,
-    maxRequests: 600, delayMs: 100, requestTimeoutMs: 12_000, totalTimeoutMs: 300_000,
+    maxPages: 120, maxDepth: 4, maxParamProbes: 60, pathListSize: 60,
+    maxRequests: 900, delayMs: 80, requestTimeoutMs: 12_000, totalTimeoutMs: 420_000,
   },
   aggressive: {
     label: 'Agresivo',
-    description: 'Cobertura maxima: mas paginas, mas parametros y diccionario completo, a mayor ritmo. Puede cargar el servidor.',
+    description: 'Cobertura maxima: mas paginas, mas parametros, diccionario completo y formularios POST, a mayor ritmo. Puede cargar el servidor.',
     modules: [
       'headers', 'crawler', 'sensitive-paths', 'http-methods', 'cors', 'directory-listing', 'error-disclosure',
-      'reflected-xss', 'sql-injection-error', 'open-redirect',
+      'reflected-xss', 'sql-injection-error', 'open-redirect', 'command-injection', 'ssti',
     ],
-    maxPages: 250, maxDepth: 5, maxParamProbes: 150, pathListSize: 200,
-    maxRequests: 2500, delayMs: 20, requestTimeoutMs: 15_000, totalTimeoutMs: 900_000,
+    maxPages: 400, maxDepth: 6, maxParamProbes: 300, pathListSize: 200,
+    maxRequests: 4000, delayMs: 15, requestTimeoutMs: 15_000, totalTimeoutMs: 1_200_000,
   },
 };
 

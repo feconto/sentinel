@@ -68,11 +68,18 @@ export interface Form {
   method: string;
   fields: string[];
 }
+/** Un punto de entrada a sondear: una URL con query (GET) o un formulario (GET/POST). */
+export interface ProbeTarget {
+  action: string;
+  method: 'get' | 'post';
+  /** nombre de campo -> valor base a partir del cual se prueba. */
+  params: Record<string, string>;
+}
 export interface CrawlState {
   pages: Map<string, HttpResult>;
   forms: Form[];
-  /** URLs con parametros de query, para sondeo. */
-  paramUrls: Map<string, URL>;
+  /** Puntos de entrada con parametros, para sondeo (GET con query y formularios GET/POST). */
+  probeTargets: ProbeTarget[];
 }
 
 export function extractLinks(html: string, base: string): string[] {
@@ -107,32 +114,43 @@ export function extractForms(html: string, base: string): Form[] {
 const STATIC_EXT = /\.(?:png|jpe?g|gif|svg|ico|css|woff2?|ttf|eot|map|mp4|mp3|pdf|zip|gz)(?:\?|$)/i;
 
 export async function crawl(env: Env): Promise<CrawlState> {
-  const st: CrawlState = { pages: new Map(), forms: [], paramUrls: new Map() };
+  const st: CrawlState = { pages: new Map(), forms: [], probeTargets: [] };
   const queue: Array<{ url: string; depth: number }> = [{ url: env.start.toString(), depth: 0 }];
   const seen = new Set<string>([env.start.toString()]);
+  const seenTargets = new Set<string>();
+  const addTarget = (action: string, method: 'get' | 'post', params: Record<string, string>) => {
+    const key = `${method} ${action}?${Object.keys(params).sort().join(',')}`;
+    if (seenTargets.has(key)) return;
+    seenTargets.add(key);
+    st.probeTargets.push({ action, method, params });
+  };
+
   while (queue.length && st.pages.size < env.profile.maxPages) {
     const { url, depth } = queue.shift()!;
     const r = await tryGet(env, url);
     if (!r || r.status >= 400 || !isHtml(r)) continue;
     st.pages.set(url, r);
     env.coverage.pages.push(originPath(url));
-    for (const f of extractForms(r.body, url)) st.forms.push(f);
+    for (const f of extractForms(r.body, url)) {
+      st.forms.push(f);
+      if (f.fields.length === 0) continue;
+      const params = Object.fromEntries(f.fields.map((name) => [name, 'test']));
+      addTarget(f.action, f.method === 'post' ? 'post' : 'get', params);
+    }
     if (depth >= env.profile.maxDepth) continue;
     for (const l of extractLinks(r.body, url)) {
       const u = new URL(l);
       if (u.host !== env.start.host || STATIC_EXT.test(u.pathname) || seen.has(l)) continue;
       seen.add(l);
-      if (u.search) st.paramUrls.set(l, u);
+      if (u.search) {
+        const params: Record<string, string> = {};
+        for (const [k, v] of u.searchParams) params[k] = v;
+        addTarget(`${u.protocol}//${u.host}${u.pathname}`, 'get', params);
+      }
       queue.push({ url: l, depth: depth + 1 });
     }
   }
   env.coverage.forms = st.forms.length;
-  for (const f of st.forms) {
-    if (f.method !== 'get' || f.fields.length === 0) continue;
-    const u = new URL(f.action);
-    for (const name of f.fields) u.searchParams.set(name, 'test');
-    st.paramUrls.set(u.toString(), u);
-  }
   return st;
 }
 
@@ -302,40 +320,45 @@ export function checkPageContent(env: Env, pages: Map<string, HttpResult>): void
 
 const SQL_ERRORS = /(you have an error in your sql syntax|warning: mysql|unclosed quotation mark|quoted string not properly terminated|pg_query\(\)|PSQLException|syntax error at or near|SQLite3?::|sqlite_error|ORA-\d{5}|SQLSTATE\[|System\.Data\.SqlClient|mysqli?_)/i;
 const REDIRECT_PARAMS = /^(next|url|redirect|redirect_uri|redirect_url|return|returnurl|return_to|dest|destination|continue|goto|target|r|u)$/i;
+// Marcadores de inyeccion de comandos: no destructivos, solo observables en texto (echo/print/sleep).
+const CMD_MARK = () => `sntlcmd${randomBytes(4).toString('hex')}`;
+// SSTI: motores de plantillas evaluan la expresion aritmetica si son vulnerables; 49 es la prueba.
+const SSTI_PAYLOADS = ['{{7*7}}', '${7*7}', '<%= 7*7 %>', '#{7*7}'];
 
-function withParam(u: URL, name: string, value: string): string {
-  const c = new URL(u.toString());
-  c.searchParams.set(name, value);
-  return c.toString();
+/** Envia una peticion probando el campo `name` con `value`, dejando los demas en su valor base. */
+async function probeOnce(env: Env, t: ProbeTarget, name: string, value: string): Promise<HttpResult | null> {
+  const params = { ...t.params, [name]: value };
+  if (t.method === 'get') {
+    const u = new URL(t.action);
+    for (const [k, v] of Object.entries(params)) u.searchParams.set(k, v);
+    return tryGet(env, u.toString());
+  }
+  return tryGet(env, t.action, { method: 'POST', body: new URLSearchParams(params).toString(), headers: { 'content-type': 'application/x-www-form-urlencoded' } });
 }
 
 export async function parameterProbes(env: Env, st: CrawlState): Promise<void> {
   const mods = new Set(env.profile.modules);
   let tested = 0;
   const max = env.profile.maxParamProbes;
-  const doneKeys = new Set<string>();
-  for (const [, u] of st.paramUrls) {
-    for (const name of new Set(u.searchParams.keys())) {
-      const key = `${u.host}${u.pathname}?${name}`;
-      if (doneKeys.has(key)) continue;
-      doneKeys.add(key);
+  for (const t of st.probeTargets) {
+    for (const name of Object.keys(t.params)) {
       if (tested >= max) return;
       tested += 1;
       env.coverage.paramsTested = tested;
-      const baseline = await tryGet(env, u.toString());
+      const baseline = await probeOnce(env, t, name, t.params[name]);
       if (!baseline) continue;
 
       if (mods.has('reflected-xss')) {
         const mark = `sntl${randomBytes(4).toString('hex')}`;
         const payloads = [`${mark}"'<x>`, ...(env.aggressive ? [`"><${mark}>`] : [])];
         for (const p of payloads) {
-          const r = await tryGet(env, withParam(u, name, p));
+          const r = await probeOnce(env, t, name, p);
           if (r && isHtml(r) && r.body.includes(p)) {
             add(env, {
-              ruleId: 'xss.reflected', title: `XSS reflejado probable en parametro "${name}"`,
+              ruleId: 'xss.reflected', title: `XSS reflejado probable en parametro "${name}" (${t.method.toUpperCase()})`,
               description: 'El valor enviado vuelve en la respuesta sin codificar caracteres HTML (<, >, comillas).',
-              severity: 'high', cwe: 'CWE-79', owasp: A03, endpoint: u.toString(), parameter: name,
-              evidence: { marker: p, reflectedRaw: true, status: r.status },
+              severity: 'high', cwe: 'CWE-79', owasp: A03, endpoint: t.action, parameter: name,
+              evidence: { marker: p, reflectedRaw: true, status: r.status, method: t.method },
               remediation: 'Codificar la salida segun el contexto (HTML, atributo, JS) y aplicar una CSP.',
             });
             break;
@@ -346,14 +369,14 @@ export async function parameterProbes(env: Env, st: CrawlState): Promise<void> {
       if (mods.has('sql-injection-error')) {
         const payloads = ["'", ...(env.aggressive ? ['"', '\\', "')"] : [])];
         for (const p of payloads) {
-          const r = await tryGet(env, withParam(u, name, `${u.searchParams.get(name) ?? ''}${p}`));
+          const r = await probeOnce(env, t, name, `${t.params[name]}${p}`);
           if (r && SQL_ERRORS.test(r.body) && !SQL_ERRORS.test(baseline.body)) {
             const m = SQL_ERRORS.exec(r.body)!;
             add(env, {
-              ruleId: 'sqli.error-based', title: `Posible inyeccion SQL en parametro "${name}"`,
+              ruleId: 'sqli.error-based', title: `Posible inyeccion SQL en parametro "${name}" (${t.method.toUpperCase()})`,
               description: 'Una comilla en el parametro produjo un mensaje de error de base de datos que no aparece con el valor normal.',
-              severity: 'high', cwe: 'CWE-89', owasp: A03, endpoint: u.toString(), parameter: name,
-              evidence: { payload: p, dbError: clip(m[0], 100), status: r.status },
+              severity: 'high', cwe: 'CWE-89', owasp: A03, endpoint: t.action, parameter: name,
+              evidence: { payload: p, dbError: clip(m[0], 100), status: r.status, method: t.method },
               remediation: 'Usar consultas parametrizadas en todo acceso a la base de datos.',
             });
             break;
@@ -361,17 +384,64 @@ export async function parameterProbes(env: Env, st: CrawlState): Promise<void> {
         }
       }
 
-      if (mods.has('open-redirect') && REDIRECT_PARAMS.test(name)) {
+      if (mods.has('open-redirect') && t.method === 'get' && REDIRECT_PARAMS.test(name)) {
         const target = 'https://sentinel-redirect.invalid/x';
-        const r = await tryGet(env, withParam(u, name, target));
+        const r = await probeOnce(env, t, name, target);
         const loc = String(r?.headers.location ?? '');
         if (r && r.status >= 300 && r.status < 400 && loc.startsWith(target)) {
           add(env, {
             ruleId: 'redirect.open', title: `Redireccion abierta en parametro "${name}"`,
             description: 'El sitio redirige a una URL externa elegida por quien hace la peticion.', severity: 'medium',
-            cwe: 'CWE-601', owasp: A01, endpoint: u.toString(), parameter: name,
+            cwe: 'CWE-601', owasp: A01, endpoint: t.action, parameter: name,
             evidence: { status: r.status, location: loc }, remediation: 'Validar el destino contra una lista de rutas internas.',
           });
+        }
+      }
+
+      if (mods.has('command-injection')) {
+        const mark = CMD_MARK();
+        // Prueba de control: el mismo marcador, en texto normal, SIN sintaxis de shell.
+        // Si una pagina solo refleja la entrada (como un campo de texto cualquiera), el
+        // marcador aparece igual aqui dentro del valor completo del parametro. La prueba
+        // real es si el payload CON ; | ` deja el marcador SOLO (la salida de un "echo"
+        // real), en vez de dejar tambien los metacaracteres del payload junto a el, que es
+        // lo que pasa cuando el servidor solo refleja texto sin ejecutar nada.
+        const control = await probeOnce(env, t, name, `${t.params[name]}${mark}`);
+        const controlReflectsPayloadWhole = control ? control.body.includes(`${t.params[name]}${mark}`) : false;
+        const payloads = [`;echo ${mark};`, `|echo ${mark}`, `` + '`echo ' + mark + '`', ...(env.aggressive ? [`$(echo ${mark})`, `&& echo ${mark} &&`] : [])];
+        for (const p of payloads) {
+          const sent = `${t.params[name]}${p}`;
+          const r = await probeOnce(env, t, name, sent);
+          if (!r || !r.body.includes(mark) || baseline.body.includes(mark)) continue;
+          // Si el cuerpo entero enviado (con los metacaracteres) sigue presente tal cual,
+          // es reflejo literal: el servidor no interpreto nada, solo mostro lo que mandamos.
+          if (controlReflectsPayloadWhole && r.body.includes(sent)) continue;
+          add(env, {
+            ruleId: 'cmdi.echo-based', title: `Posible inyeccion de comandos en parametro "${name}" (${t.method.toUpperCase()})`,
+            description: 'Un comando "echo" enviado dentro de sintaxis de shell corrio: su salida aparece sola, sin los metacaracteres del payload.',
+            severity: 'critical', cwe: 'CWE-78', owasp: A03, endpoint: t.action, parameter: name,
+            evidence: { payload: clip(p, 60), marker: mark, status: r.status, method: t.method },
+            remediation: 'Nunca pasar entrada de usuario a un shell; usar APIs especificas sin interprete de comandos.',
+          });
+          break;
+        }
+      }
+
+      if (mods.has('ssti')) {
+        for (const p of SSTI_PAYLOADS) {
+          const r = await probeOnce(env, t, name, p);
+          // Si "49" aparece pero el payload en si tambien sigue completo en el cuerpo
+          // (p. ej. "{{7*7}}" sin cambios), es reflejo literal, no evaluacion: se descarta.
+          if (r && isHtml(r) && r.body.includes('49') && !r.body.includes(p) && !baseline.body.includes('49')) {
+            add(env, {
+              ruleId: 'ssti.arithmetic', title: `Posible inyeccion de plantillas (SSTI) en parametro "${name}" (${t.method.toUpperCase()})`,
+              description: 'El motor de plantillas evaluo una expresion aritmetica enviada como dato (7*7 = 49 aparecio en la respuesta, no el texto original).',
+              severity: 'critical', cwe: 'CWE-1336', owasp: A03, endpoint: t.action, parameter: name,
+              evidence: { payload: p, status: r.status, method: t.method },
+              remediation: 'No incrustar entrada de usuario en plantillas sin saneamiento; usar un motor en modo sandbox.',
+            });
+            break;
+          }
         }
       }
     }

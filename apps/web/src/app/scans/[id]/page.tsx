@@ -62,14 +62,31 @@ export default function ScanDetailPage() {
             <div className="space-y-3">
               {findings.map((f) => (
                 <details key={f.id} className="rounded border border-slate-800 bg-slate-950/50 p-3">
-                  <summary className="flex cursor-pointer flex-wrap items-center gap-2 text-sm text-slate-100">
-                    <SeverityBadge s={f.severity} /> {f.title}
-                    <span className="text-xs text-slate-500">{f.cwe} {f.parameter ? `- ${f.parameter}` : ""}</span>
+                  <summary className="cursor-pointer text-sm text-slate-100">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <SeverityBadge s={f.severity} /> {f.title}
+                      <span className="text-xs text-slate-500">{f.cwe}</span>
+                    </div>
+                    <div className="mt-1 flex flex-wrap items-center gap-2 text-xs">
+                      <span className="font-semibold uppercase text-slate-500">URL:</span>
+                      <a
+                        href={f.endpoint}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={(e) => e.stopPropagation()}
+                        className="break-all font-mono text-cyan-300 underline hover:text-cyan-200"
+                      >
+                        {f.endpoint}
+                      </a>
+                      {f.parameter && (
+                        <span className="rounded bg-amber-500/15 px-2 py-0.5 text-amber-300">parametro: {f.parameter}</span>
+                      )}
+                    </div>
                   </summary>
                   <div className="mt-2 space-y-2 text-sm text-slate-300">
                     <p>{f.description}</p>
                     {f.remediation && <p><span className="text-slate-500">Correccion: </span>{f.remediation}</p>}
-                    <p className="text-xs text-slate-500">{f.owasp} - {f.endpoint}</p>
+                    <p className="text-xs text-slate-500">{f.owasp}</p>
                     <pre className="overflow-x-auto rounded bg-slate-900 p-2 text-xs text-slate-400">{JSON.stringify(f.evidence, null, 2)}</pre>
                   </div>
                 </details>
