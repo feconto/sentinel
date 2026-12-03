@@ -58,6 +58,10 @@ RUN printf '#!/bin/sh\nexec python3 /opt/sqlmap/sqlmap.py "$@"\n' > /usr/local/b
   && ln -s /opt/zap/zap-baseline.py /usr/local/bin/zap-baseline.py \
   && ln -s /opt/zap/zap-full-scan.py /usr/local/bin/zap-full-scan.py \
   && chmod +x /opt/zap/zap-baseline.py /opt/zap/zap-full-scan.py
+# Build completo verificado: `docker run --rm --entrypoint sh sentinel-api:dev -c
+# "which zap-baseline.py zap-full-scan.py java"` resuelve los 3 reales dentro de la
+# imagen final (sentinel-api:dev, sha256:bbe7b3dceefc, 1.92GB). Ejecutar ZAP contra un
+# objetivo real (no solo confirmar que el binario corre) sigue pendiente.
 # CA corporativa opcional (proxy TLS). El glob evita fallar si no existe.
 COPY apps/api/package.json apps/api/package-lock.json deploy/certs* /tmp/build/
 ENV NODE_EXTRA_CA_CERTS=/tmp/build/corporate-ca.pem
