@@ -18,11 +18,12 @@ import { INTENSITIES, Intensity, isIntensity, PROFILES } from '../scanner-engine
 import { WebAuditEngine } from '../scanner-engines/web-audit.engine';
 import { NucleiEngine } from '../scanner-engines/nuclei.engine';
 import { DalfoxEngine } from '../scanner-engines/dalfox.engine';
+import { SqlmapEngine } from '../scanner-engines/sqlmap.engine';
 import { ScopeViolation } from '../scanner-engines/pinned-http';
 import { EngineResult, NormalizedFinding } from '../scanner-engines/scanner-engine';
 
 /** Motores de terceros: sus hallazgos nunca entran como 'detected' sin pasar por revision. */
-const THIRD_PARTY_ENGINES = new Set(['nuclei', 'dalfox']);
+const THIRD_PARTY_ENGINES = new Set(['nuclei', 'dalfox', 'sqlmap']);
 
 const MAX_CONCURRENT = 2;
 /** Credenciales en vuelo por escaneo, solo en memoria. Se borran al terminar. */
@@ -56,6 +57,7 @@ export class ScansService implements OnApplicationShutdown {
     private readonly engine: WebAuditEngine,
     private readonly nuclei: NucleiEngine,
     private readonly dalfox: DalfoxEngine,
+    private readonly sqlmap: SqlmapEngine,
   ) {}
 
   async start(ctx: Ctx, projectId: string, url: string, profile: string, loginUrl?: string, credentialsText?: string) {
@@ -87,6 +89,7 @@ export class ScansService implements OnApplicationShutdown {
           { id: this.engine.id, version: this.engine.version, intensity },
           { id: this.nuclei.id, version: this.nuclei.version, intensity },
           { id: this.dalfox.id, version: this.dalfox.version, intensity },
+          { id: this.sqlmap.id, version: this.sqlmap.version, intensity },
         ],
       },
     });
@@ -137,6 +140,7 @@ export class ScansService implements OnApplicationShutdown {
       for (const [name, run] of [
         ['nuclei', () => this.nuclei.run({ scanId, targetUrl, policies, timeoutMs: PROFILES[intensity].requestTimeoutMs, intensity }, ac.signal)],
         ['dalfox', () => this.dalfox.run({ scanId, targetUrl, policies, timeoutMs: PROFILES[intensity].requestTimeoutMs, intensity }, ac.signal)],
+        ['sqlmap', () => this.sqlmap.run({ scanId, targetUrl, policies, timeoutMs: PROFILES[intensity].requestTimeoutMs, intensity }, ac.signal)],
       ] as const) {
         try {
           thirdPartyResults.push(await run());

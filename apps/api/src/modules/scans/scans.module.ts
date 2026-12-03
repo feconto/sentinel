@@ -4,12 +4,13 @@ import { ProjectsModule } from '../projects/projects.module';
 import { WebAuditEngine } from '../scanner-engines/web-audit.engine';
 import { NucleiEngine } from '../scanner-engines/nuclei.engine';
 import { DalfoxEngine } from '../scanner-engines/dalfox.engine';
+import { SqlmapEngine } from '../scanner-engines/sqlmap.engine';
 import { ScansController } from './scans.controller';
 import { ScansService } from './scans.service';
 
 @Module({
   imports: [AuthModule, ProjectsModule],
   controllers: [ScansController],
-  providers: [ScansService, WebAuditEngine, NucleiEngine, DalfoxEngine],
+  providers: [ScansService, WebAuditEngine, NucleiEngine, DalfoxEngine, SqlmapEngine],
 })
 export class ScansModule {}
