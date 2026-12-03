@@ -1,16 +1,25 @@
 # SENTINEL API (NestJS). Contexto de build: raiz del repo.
 # Nuclei y Dalfox se copian de sus binarios oficiales: nunca se monta el socket de
-# Docker en este contenedor, ambos corren como procesos hijos del propio API, sin
-# privilegios extra.
+# Docker en este contenedor, corren como procesos hijos del propio API, sin
+# privilegios extra. sqlmap no tiene binario compilado: es un script Python puro
+# (sin dependencias de pip), se clona su repo oficial en una etapa aparte.
 FROM projectdiscovery/nuclei:latest AS nuclei
 FROM hahwul/dalfox:latest AS dalfox
+FROM python:3.12-slim AS sqlmap-src
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
+  && rm -rf /var/lib/apt/lists/* \
+  && git clone --depth 1 https://github.com/sqlmapproject/sqlmap.git /opt/sqlmap
 
 FROM node:22-bookworm-slim
 WORKDIR /app
-RUN apt-get update && apt-get install -y --no-install-recommends openssl ca-certificates \
-  && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends openssl ca-certificates python3 \
+  && rm -rf /var/lib/apt/lists/* \
+  && ln -s /usr/bin/python3 /usr/local/bin/python
 COPY --from=nuclei /usr/local/bin/nuclei /usr/local/bin/nuclei
 COPY --from=dalfox /app/dalfox /usr/local/bin/dalfox
+COPY --from=sqlmap-src /opt/sqlmap /opt/sqlmap
+RUN printf '#!/bin/sh\nexec python3 /opt/sqlmap/sqlmap.py "$@"\n' > /usr/local/bin/sqlmap \
+  && chmod +x /usr/local/bin/sqlmap
 # CA corporativa opcional (proxy TLS). El glob evita fallar si no existe.
 COPY apps/api/package.json apps/api/package-lock.json deploy/certs* /tmp/build/
 ENV NODE_EXTRA_CA_CERTS=/tmp/build/corporate-ca.pem
