@@ -18,6 +18,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends git ca-certific
      fi \
   && git clone --depth 1 https://github.com/sqlmapproject/sqlmap.git /opt/sqlmap
 
+# OWASP ZAP: a diferencia de Nuclei/Dalfox (binarios Go de archivo unico), ZAP es una
+# aplicacion Java completa. Se copia el directorio de instalacion entero (/zap en la
+# imagen oficial) junto con el JRE que la imagen ya trae, en vez de solo un binario.
+# PENDIENTE DE VERIFICAR: la ruta "/zap" es la documentada por el proyecto (los scripts
+# zap-baseline.py/zap-full-scan.py estan en el PATH del contenedor oficial), pero no se
+# confirmo todavia con `docker run` por falta de memoria en esta sesion (0.2 GB libres
+# al momento de este cambio). Confirmar antes de construir esta imagen.
+FROM ghcr.io/zaproxy/zaproxy:stable AS zap
+
 # La imagen oficial de Nuclei NO trae plantillas preempaquetadas: sin esto,
 # "nuclei -target ..." falla con "no templates provided for scan". Se clona el
 # repo oficial de plantillas en una etapa aparte, version fija (no "latest" en
@@ -35,15 +44,21 @@ RUN apt-get update && apt-get install -y --no-install-recommends git ca-certific
 
 FROM node:22-bookworm-slim
 WORKDIR /app
-RUN apt-get update && apt-get install -y --no-install-recommends openssl ca-certificates python3 \
+# openjdk-17-jre-headless: requerido solo para correr ZAP (aplicacion Java). Sin esto,
+# el directorio /zap copiado abajo no tiene con que ejecutarse.
+RUN apt-get update && apt-get install -y --no-install-recommends openssl ca-certificates python3 openjdk-17-jre-headless \
   && rm -rf /var/lib/apt/lists/* \
   && ln -s /usr/bin/python3 /usr/local/bin/python
 COPY --from=nuclei /usr/local/bin/nuclei /usr/local/bin/nuclei
 COPY --from=dalfox /app/dalfox /usr/local/bin/dalfox
 COPY --from=sqlmap-src /opt/sqlmap /opt/sqlmap
 COPY --from=nuclei-templates-src /opt/nuclei-templates /opt/nuclei-templates
+COPY --from=zap /zap /opt/zap
 RUN printf '#!/bin/sh\nexec python3 /opt/sqlmap/sqlmap.py "$@"\n' > /usr/local/bin/sqlmap \
-  && chmod +x /usr/local/bin/sqlmap
+  && chmod +x /usr/local/bin/sqlmap \
+  && ln -s /opt/zap/zap-baseline.py /usr/local/bin/zap-baseline.py \
+  && ln -s /opt/zap/zap-full-scan.py /usr/local/bin/zap-full-scan.py \
+  && chmod +x /opt/zap/zap-baseline.py /opt/zap/zap-full-scan.py
 # CA corporativa opcional (proxy TLS). El glob evita fallar si no existe.
 COPY apps/api/package.json apps/api/package-lock.json deploy/certs* /tmp/build/
 ENV NODE_EXTRA_CA_CERTS=/tmp/build/corporate-ca.pem
