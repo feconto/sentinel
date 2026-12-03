@@ -15,35 +15,52 @@ function writeFakeSqlmap(stdout: string): string {
   return path;
 }
 
-const VULNERABLE_OUTPUT = `
+/**
+ * Salida real capturada de una corrida de sqlmap 1.10.12.5#dev contra DVWA
+ * (vulnerabilities/sqli/?id=1&Submit=Submit, autenticado, security=low):
+ * un solo "Parameter:" con VARIOS bloques Type/Title/Payload, uno por tecnica.
+ */
+const REAL_VULNERABLE_OUTPUT = `
         ___
        __H__
- ___ ___[.]_____ ___ ___  {1.8.3#stable}
-sqlmap/1.8.3 - automatic SQL injection and database takeover tool
+ ___ ___[)]_____ ___ ___  {1.10.12.5#dev}
+|_ -| . [(]     | .'| . |
+|___|_  [,]_|_|_|__,|  _|
+      |_|V...       |_|   https://sqlmap.org
 
-[*] starting scan
+[*] starting @ 20:21:16 /2026-12-03/
 
+sqlmap identified the following injection point(s) with a total of 182 HTTP(s) requests:
+---
 Parameter: id (GET)
     Type: boolean-based blind
-    Title: OR boolean-based blind - WHERE or HAVING clause (Generic comment)
-    Payload: id=1 AND 1=1
+    Title: OR boolean-based blind - WHERE or HAVING clause (NOT - MySQL comment)
+    Payload: id=1' OR NOT 8214=8214#&Submit=Submit
 
-Parameter: id (GET)
     Type: error-based
-    Title: MySQL error-based - comment
-    Payload: id=1 AND (SELECT 1 FROM(SELECT COUNT(*))x)
+    Title: MySQL >= 5.1 AND error-based - WHERE, HAVING, ORDER BY or GROUP BY clause (EXTRACTVALUE)
+    Payload: id=1' AND EXTRACTVALUE(6527,CONCAT(0x5c,0x7176786a71,(SELECT (ELT(6527=6527,1))),0x71787a7871))-- teOI&Submit=Submit
 
-[*] shutting down
+    Type: time-based blind
+    Title: MySQL >= 5.0.12 AND time-based blind (query SLEEP)
+    Payload: id=1' AND (SELECT 2245 FROM (SELECT(!SLEEP(5)))aHSB)-- nnYr&Submit=Submit
+
+    Type: UNION query
+    Title: MySQL UNION query (NULL) - 2 columns
+    Payload: id=1' UNION ALL SELECT CONCAT(0x7176786a71,0x626650667a62437069624a536e7842565771426d48757a4e7147636e6c6672586478536a6d45496f,0x71787a7871),NULL#&Submit=Submit
+---
+
+[*] ending @ 20:21:33 /2026-12-03/
 `;
 
 describe('SqlmapEngine', () => {
-  it('parses vulnerable parameter blocks and maps severity, cwe and payload', async () => {
-    const script = writeFakeSqlmap(VULNERABLE_OUTPUT);
+  it('parses all technique blocks under one Parameter and maps severity, cwe and payload', async () => {
+    const script = writeFakeSqlmap(REAL_VULNERABLE_OUTPUT);
     const engine = new SqlmapEngine();
     const result = await engine.run(
       {
         scanId: 's1',
-        targetUrl: 'http://127.0.0.1/?id=1',
+        targetUrl: 'http://127.0.0.1/vulnerabilities/sqli/?id=1&Submit=Submit',
         policies: LAB_POLICY,
         timeoutMs: 1000,
         intensity: 'low',
@@ -53,23 +70,21 @@ describe('SqlmapEngine', () => {
       new AbortController().signal,
     );
     expect(result.engine).toBe('sqlmap');
-    expect(result.version).toBe('1.8.3');
-    expect(result.findings).toHaveLength(2);
+    expect(result.version).toBe('1.10.12.5#dev');
+    expect(result.findings).toHaveLength(4);
     expect(result.findings[0]).toMatchObject({
       ruleId: 'sqlmap.boolean-based-blind',
       severity: 'high',
       cwe: 'CWE-89',
       parameter: 'id',
     });
-    expect(result.findings[1]).toMatchObject({
-      ruleId: 'sqlmap.error-based',
-      severity: 'critical',
-      cwe: 'CWE-89',
-    });
+    expect(result.findings[1]).toMatchObject({ ruleId: 'sqlmap.error-based', severity: 'critical' });
+    expect(result.findings[2]).toMatchObject({ ruleId: 'sqlmap.time-based-blind', severity: 'high' });
+    expect(result.findings[3]).toMatchObject({ ruleId: 'sqlmap.union-query', severity: 'critical' });
   });
 
   it('returns no findings when sqlmap reports nothing vulnerable', async () => {
-    const script = writeFakeSqlmap('sqlmap/1.8.3\n[*] all tested parameters do not appear to be injectable\n');
+    const script = writeFakeSqlmap('{1.10.12.5#dev}\n[*] all tested parameters do not appear to be injectable\n');
     const engine = new SqlmapEngine();
     const result = await engine.run(
       {

@@ -15,14 +15,24 @@ export interface SqlmapContext extends ScanContext {
 }
 
 /**
- * sqlmap no tiene salida JSON nativa: solo texto e informes en --output-dir.
- * Se parsea el bloque que imprime por cada parametro vulnerable, con esta forma:
+ * sqlmap no tiene salida JSON nativa: solo texto e informes en --output-dir. Para un
+ * parametro vulnerable imprime UN solo "Parameter: id (GET)" seguido de VARIOS bloques
+ * Type/Title/Payload, uno por tecnica de inyeccion encontrada (confirmado contra una
+ * corrida real):
  *   Parameter: id (GET)
  *       Type: boolean-based blind
- *       Title: OR boolean-based blind - WHERE or HAVING clause (Generic comment)
+ *       Title: ...
  *       Payload: id=1 AND 1=1
+ *
+ *       Type: error-based
+ *       Title: ...
+ *       Payload: id=1 AND ...
+ * Se parsea en dos pasos: primero se encuentra cada bloque "Parameter: X (METHOD)"
+ * y el texto hasta el siguiente "Parameter:" o el separador final "---"; luego, dentro
+ * de ese texto, cada bloque Type/Title/Payload por separado.
  */
-const BLOCK_RE = /Parameter:\s*(\S+)\s*\(([A-Za-z]+)\)\s*\n\s*Type:\s*(.+)\s*\n\s*Title:\s*(.+)\s*\n\s*Payload:\s*(.+)/g;
+const PARAM_BLOCK_RE = /Parameter:\s*(\S+)\s*\(([A-Za-z]+)\)\s*\n([\s\S]*?)(?=\nParameter:|\n---|\n\[|$)/g;
+const TYPE_BLOCK_RE = /Type:\s*(.+)\s*\n\s*Title:\s*(.+)\s*\n\s*Payload:\s*(.+)/g;
 
 /** sqlmap no reporta severidad: toda inyeccion SQL confirmada se trata como alta por defecto. */
 const TYPE_SEVERITY: Record<string, SeverityLevel> = {
@@ -95,35 +105,40 @@ export class SqlmapEngine {
 
   private parse(text: string, fallbackEndpoint: string): NormalizedFinding[] {
     const findings: NormalizedFinding[] = [];
-    let m: RegExpExecArray | null;
-    BLOCK_RE.lastIndex = 0;
-    while ((m = BLOCK_RE.exec(text)) !== null) {
-      const [, param, method, type, title, payload] = m;
-      const sev = TYPE_SEVERITY[type.trim().toLowerCase()] ?? 'high';
-      findings.push({
-        ruleId: `sqlmap.${type.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
-        title: `Inyeccion SQL (${type.trim()}) en parametro ${param}`,
-        description: title.trim(),
-        severity: sev,
-        cwe: 'CWE-89',
-        owasp: 'A03:2021',
-        endpoint: fallbackEndpoint,
-        parameter: param,
-        evidence: {
-          method: method.trim(),
-          type: type.trim(),
-          // Nunca el payload sin acotar; mismo criterio que Nuclei/Dalfox.
-          payload: payload.trim().slice(0, 300),
-        },
-        remediation: 'Usar consultas parametrizadas; nunca concatenar entrada de usuario en SQL.',
-      });
+    let pm: RegExpExecArray | null;
+    PARAM_BLOCK_RE.lastIndex = 0;
+    while ((pm = PARAM_BLOCK_RE.exec(text)) !== null) {
+      const [, param, method, body] = pm;
+      let tm: RegExpExecArray | null;
+      TYPE_BLOCK_RE.lastIndex = 0;
+      while ((tm = TYPE_BLOCK_RE.exec(body)) !== null) {
+        const [, type, title, payload] = tm;
+        const sev = TYPE_SEVERITY[type.trim().toLowerCase()] ?? 'high';
+        findings.push({
+          ruleId: `sqlmap.${type.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+          title: `Inyeccion SQL (${type.trim()}) en parametro ${param}`,
+          description: title.trim(),
+          severity: sev,
+          cwe: 'CWE-89',
+          owasp: 'A03:2021',
+          endpoint: fallbackEndpoint,
+          parameter: param,
+          evidence: {
+            method: method.trim(),
+            type: type.trim(),
+            // Nunca el payload sin acotar; mismo criterio que Nuclei/Dalfox.
+            payload: payload.trim().slice(0, 300),
+          },
+          remediation: 'Usar consultas parametrizadas; nunca concatenar entrada de usuario en SQL.',
+        });
+      }
     }
     return findings;
   }
 
-  /** sqlmap imprime su version en la primera linea del banner, ej. "sqlmap/1.8.3". */
+  /** sqlmap imprime su version entre llaves en el banner ASCII, ej. "{1.10.12.5#dev}". */
   private readVersion(text: string): string {
-    const m = /sqlmap\/([\d.]+)/.exec(text);
+    const m = /\{([\d.]+(?:#\w+)?)\}/.exec(text);
     return m?.[1] ?? 'unknown';
   }
 
