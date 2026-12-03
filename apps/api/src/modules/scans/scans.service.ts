@@ -19,6 +19,7 @@ import { WebAuditEngine } from '../scanner-engines/web-audit.engine';
 import { NucleiEngine } from '../scanner-engines/nuclei.engine';
 import { DalfoxEngine } from '../scanner-engines/dalfox.engine';
 import { SqlmapEngine } from '../scanner-engines/sqlmap.engine';
+import { ZapEngine } from '../scanner-engines/zap.engine';
 import { ScopeViolation } from '../scanner-engines/pinned-http';
 import { EngineResult, NormalizedFinding } from '../scanner-engines/scanner-engine';
 
@@ -58,6 +59,11 @@ export class ScansService implements OnApplicationShutdown {
     private readonly nuclei: NucleiEngine,
     private readonly dalfox: DalfoxEngine,
     private readonly sqlmap: SqlmapEngine,
+    // ZAP: inyectado pero NO conectado al loop de ejecucion todavia. El Dockerfile
+    // no incluye el binario zap-baseline.py/zap-full-scan.py (JVM, 1-2 GB al arrancar,
+    // pendiente de build y verificacion real contra DVWA). Agregarlo al loop de abajo
+    // sin eso rompe scans reales con "binario no encontrado" en cada corrida.
+    private readonly zap: ZapEngine,
   ) {}
 
   async start(ctx: Ctx, projectId: string, url: string, profile: string, loginUrl?: string, credentialsText?: string) {
@@ -90,6 +96,8 @@ export class ScansService implements OnApplicationShutdown {
           { id: this.nuclei.id, version: this.nuclei.version, intensity },
           { id: this.dalfox.id, version: this.dalfox.version, intensity },
           { id: this.sqlmap.id, version: this.sqlmap.version, intensity },
+          // ZAP se REGISTRA en el metadata del scan (visible en "Engine Management")
+          // pero no se ejecuta: ver nota en el constructor.
         ],
       },
     });
@@ -209,6 +217,21 @@ export class ScansService implements OnApplicationShutdown {
       fields: { security: 'low', seclev_submit: 'Submit' },
       tokenField: 'user_token',
     };
+  }
+
+  /**
+   * Estado de disponibilidad de motores para la futura pantalla "Engine Management"
+   * (Master Engineering Directive, seccion 11). ZAP aparece como registrado pero no
+   * ejecutable hasta que el Dockerfile tenga el binario y se verifique en vivo.
+   */
+  engineStatus() {
+    return [
+      { id: this.engine.id, version: this.engine.version, enabled: true },
+      { id: this.nuclei.id, version: this.nuclei.version, enabled: true },
+      { id: this.dalfox.id, version: this.dalfox.version, enabled: true },
+      { id: this.sqlmap.id, version: this.sqlmap.version, enabled: true },
+      { id: this.zap.id, version: this.zap.version, enabled: false, reason: 'binario no incluido en el build todavia' },
+    ];
   }
 
   async list(ctx: Ctx, projectId: string, page: number, pageSize: number): Promise<Page<unknown>> {
