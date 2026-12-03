@@ -82,9 +82,10 @@ export class DalfoxEngine {
       '--silence',
       '--no-color',
       '--only-poc', cfg.onlyPoc,
-      '--worker', String(cfg.workers),
+      '--workers', String(cfg.workers),
       '--timeout', '8', // segundos por peticion individual
-      '--skip-bav', // sin pruebas de blind XSS con callback externo: nada fuera de la red del escaner
+      // Sin -b/--blind-oob: Dalfox no manda ningun callback de blind XSS fuera de
+      // la red del escaner a menos que se le pida explicitamente con esas flags.
     ];
 
     try {
@@ -106,7 +107,7 @@ export class DalfoxEngine {
           workers: cfg.workers,
           totalRequests: report.meta?.total_requests ?? 0,
           incomplete: report.meta?.incomplete ?? false,
-          limits: 'Solo tipos V/A (XSS confirmado o deteccion estatica). Sin --skip-bav: sin callbacks externos.',
+          limits: 'Solo tipos V/A (XSS confirmado o deteccion estatica). Sin -b/--blind-oob: sin callbacks externos.',
         },
       };
     } finally {

@@ -18,6 +18,21 @@ RUN apt-get update && apt-get install -y --no-install-recommends git ca-certific
      fi \
   && git clone --depth 1 https://github.com/sqlmapproject/sqlmap.git /opt/sqlmap
 
+# La imagen oficial de Nuclei NO trae plantillas preempaquetadas: sin esto,
+# "nuclei -target ..." falla con "no templates provided for scan". Se clona el
+# repo oficial de plantillas en una etapa aparte, version fija (no "latest" en
+# cada build), para que el conjunto de plantillas sea reproducible.
+FROM python:3.12-slim AS nuclei-templates-src
+COPY deploy/certs/ /tmp/certs/
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
+  && rm -rf /var/lib/apt/lists/* \
+  && if [ -f /tmp/certs/corporate-ca.pem ]; then \
+       cp /tmp/certs/corporate-ca.pem /usr/local/share/ca-certificates/corporate-ca.crt \
+       && update-ca-certificates; \
+     fi \
+  && git clone --depth 1 --branch main https://github.com/projectdiscovery/nuclei-templates.git /opt/nuclei-templates \
+  && rm -rf /opt/nuclei-templates/.git
+
 FROM node:22-bookworm-slim
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends openssl ca-certificates python3 \
@@ -26,6 +41,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends openssl ca-cert
 COPY --from=nuclei /usr/local/bin/nuclei /usr/local/bin/nuclei
 COPY --from=dalfox /app/dalfox /usr/local/bin/dalfox
 COPY --from=sqlmap-src /opt/sqlmap /opt/sqlmap
+COPY --from=nuclei-templates-src /opt/nuclei-templates /opt/nuclei-templates
 RUN printf '#!/bin/sh\nexec python3 /opt/sqlmap/sqlmap.py "$@"\n' > /usr/local/bin/sqlmap \
   && chmod +x /usr/local/bin/sqlmap
 # CA corporativa opcional (proxy TLS). El glob evita fallar si no existe.

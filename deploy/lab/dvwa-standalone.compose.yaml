@@ -1,0 +1,18 @@
+# Compose minimo para levantar solo el laboratorio DVWA (fuera del stack SENTINEL),
+# reutilizando el volumen de datos ya existente de una sesion anterior
+# (dvwa-lab_dvwa-db). Pensado para verificar Nuclei/Dalfox/sqlmap contra un
+# objetivo real sin levantar Postgres/Redis/sentinel-api todavia.
+services:
+  dvwa:
+    image: vulnerables/web-dvwa
+    ports:
+      - "127.0.0.1:4280:80"
+    volumes:
+      - dvwa-db-fresh:/var/lib/mysql
+    restart: unless-stopped
+    mem_limit: 256m
+volumes:
+  # Volumen nuevo, propio de esta verificacion: el viejo "dvwa-lab_dvwa-db" tenia
+  # datos de MySQL incompatibles con esta imagen (mysqld nunca arrancaba, sin error
+  # visible). No se borra ese volumen: puede pertenecer a otra sesion/proyecto.
+  dvwa-db-fresh:

@@ -12,6 +12,12 @@ export interface NucleiContext extends ScanContext {
   binaryArgsPrefix?: string[];
   /** Resolver DNS inyectable; por defecto usa DNS real. Solo pruebas. */
   resolver?: import('../scope').Resolver;
+  /**
+   * Carpeta de plantillas dentro del contenedor. La imagen oficial de Nuclei no
+   * trae plantillas: sin esto, el binario falla con "no templates provided for
+   * scan". Por defecto usa las clonadas en el build (/opt/nuclei-templates).
+   */
+  templatesDir?: string;
 }
 
 interface NucleiJsonLine {
@@ -63,10 +69,12 @@ export class NucleiEngine {
 
     const bin = ctx.binaryPath ?? '/usr/local/bin/nuclei';
     const argsPrefix = ctx.binaryArgsPrefix ?? [];
+    const templatesDir = ctx.templatesDir ?? '/opt/nuclei-templates';
     const cfg = RATE_LIMIT[ctx.intensity];
     const args = [
       ...argsPrefix,
       '-target', ctx.targetUrl,
+      '-templates', templatesDir,
       '-jsonl',
       '-silent',
       '-no-color',
@@ -75,6 +83,8 @@ export class NucleiEngine {
       '-timeout', '8',
       '-no-interactsh', // sin salidas fuera de la red del escaner
       '-disable-update-check',
+      // Sin -update-templates/-ut: Nuclei no descarga nada en tiempo de scan por
+      // defecto, usa las plantillas fijadas en el build (-templates arriba).
     ];
     if (cfg.templates.length) args.push('-tags', cfg.templates.join(','));
 
