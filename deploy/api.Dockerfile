@@ -6,8 +6,16 @@
 FROM projectdiscovery/nuclei:latest AS nuclei
 FROM hahwul/dalfox:latest AS dalfox
 FROM python:3.12-slim AS sqlmap-src
+# CA corporativa opcional (proxy TLS, p. ej. Netskope): sin esto, "git clone" sobre
+# HTTPS falla con "server verification failed" detras de un proxy que reinyecta su
+# propio certificado. El glob evita fallar si el archivo no existe.
+COPY deploy/certs/ /tmp/certs/
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
   && rm -rf /var/lib/apt/lists/* \
+  && if [ -f /tmp/certs/corporate-ca.pem ]; then \
+       cp /tmp/certs/corporate-ca.pem /usr/local/share/ca-certificates/corporate-ca.crt \
+       && update-ca-certificates; \
+     fi \
   && git clone --depth 1 https://github.com/sqlmapproject/sqlmap.git /opt/sqlmap
 
 FROM node:22-bookworm-slim
