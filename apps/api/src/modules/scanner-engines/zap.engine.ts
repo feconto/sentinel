@@ -1,6 +1,5 @@
 import { spawn } from 'node:child_process';
 import { readFile, unlink } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Injectable, Logger } from '@nestjs/common';
 import { Intensity } from './intensity';
@@ -19,6 +18,13 @@ export interface ZapContext extends ScanContext {
   binaryArgsPrefix?: string[];
   /** Resolver DNS inyectable; por defecto usa DNS real. Solo pruebas. */
   resolver?: import('../scope').Resolver;
+  /**
+   * Directorio donde zap-baseline.py/zap-full-scan.py resuelven TODA ruta de archivo
+   * (-J, -r, etc.), siempre relativa a el (confirmado leyendo el script real: la
+   * variable interna es literal "/zap/wrk/"). No es configurable en el script mismo;
+   * este campo solo existe para poder usar una carpeta temporal en las pruebas.
+   */
+  workDir?: string;
 }
 
 interface ZapAlertInstance {
@@ -97,11 +103,15 @@ export class ZapEngine {
     const profile = ZAP_PROFILE[ctx.intensity];
     const bin = ctx.scriptPath ?? profile.script;
     const argsPrefix = ctx.binaryArgsPrefix ?? [];
-    const outFile = join(tmpdir(), `zap-${ctx.scanId}-${Date.now()}.json`);
+    const workDir = ctx.workDir ?? '/zap/wrk';
+    const outName = `zap-${ctx.scanId}-${Date.now()}.json`;
+    const outFile = join(workDir, outName);
     const args = [
       ...argsPrefix,
       '-t', ctx.targetUrl,
-      '-J', outFile,
+      // -J se pasa como nombre relativo a workDir: el script ignora una ruta absoluta
+      // distinta de /zap/wrk y siempre escribe ahi.
+      '-J', outName,
       '-m', String(profile.spiderMins),
       '-T', String(profile.timeoutMin),
       '-I', // no falla el proceso por warnings; SENTINEL decide severidad, no el exit code

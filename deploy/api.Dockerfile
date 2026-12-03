@@ -43,11 +43,23 @@ RUN apt-get update && apt-get install -y --no-install-recommends git ca-certific
 
 FROM node:22-bookworm-slim
 WORKDIR /app
+# CA corporativa opcional (proxy TLS). Se copia aqui, ANTES de pip3 install: sin la CA
+# instalada en el almacen del sistema, pip falla con "SSLError ... self-signed
+# certificate in certificate chain" contra pypi.org/files.pythonhosted.org, igual que
+# le pasaba antes a git clone en la etapa de sqlmap.
+COPY deploy/certs/ /tmp/certs-final/
 # openjdk-17-jre-headless: requerido solo para correr ZAP (aplicacion Java). Sin esto,
-# el directorio /zap copiado abajo no tiene con que ejecutarse.
-RUN apt-get update && apt-get install -y --no-install-recommends openssl ca-certificates python3 openjdk-17-jre-headless \
+# el directorio /zap copiado abajo no tiene con que ejecutarse. python3-pip + pyyaml +
+# requests: zap-baseline.py/zap-full-scan.py los importan (confirmado con `docker run`
+# contra la imagen oficial: "ModuleNotFoundError: No module named 'yaml'" sin esto).
+RUN apt-get update && apt-get install -y --no-install-recommends openssl ca-certificates python3 python3-pip openjdk-17-jre-headless \
   && rm -rf /var/lib/apt/lists/* \
-  && ln -s /usr/bin/python3 /usr/local/bin/python
+  && if [ -f /tmp/certs-final/corporate-ca.pem ]; then \
+       cp /tmp/certs-final/corporate-ca.pem /usr/local/share/ca-certificates/corporate-ca.crt \
+       && update-ca-certificates; \
+     fi \
+  && ln -s /usr/bin/python3 /usr/local/bin/python \
+  && pip3 install --no-cache-dir --break-system-packages pyyaml==6.0.4 requests==2.34.2 zaproxy==0.6.0
 COPY --from=nuclei /usr/local/bin/nuclei /usr/local/bin/nuclei
 COPY --from=dalfox /app/dalfox /usr/local/bin/dalfox
 COPY --from=sqlmap-src /opt/sqlmap /opt/sqlmap
@@ -57,7 +69,12 @@ RUN printf '#!/bin/sh\nexec python3 /opt/sqlmap/sqlmap.py "$@"\n' > /usr/local/b
   && chmod +x /usr/local/bin/sqlmap \
   && ln -s /opt/zap/zap-baseline.py /usr/local/bin/zap-baseline.py \
   && ln -s /opt/zap/zap-full-scan.py /usr/local/bin/zap-full-scan.py \
-  && chmod +x /opt/zap/zap-baseline.py /opt/zap/zap-full-scan.py
+  && chmod +x /opt/zap/zap-baseline.py /opt/zap/zap-full-scan.py \
+  && mkdir -p /zap/wrk && chmod 1777 /zap/wrk
+# /zap/wrk: zap-baseline.py/zap-full-scan.py resuelven TODA ruta de archivo (-J, -r,
+# etc.) relativa a este directorio fijo (confirmado leyendo el script: base_dir =
+# '/zap/wrk/'), no respetan una ruta absoluta pasada por -J. chmod 1777 (sticky bit)
+# para que el usuario no-root "node" pueda escribir ahi.
 # Build completo verificado: `docker run --rm --entrypoint sh sentinel-api:dev -c
 # "which zap-baseline.py zap-full-scan.py java"` resuelve los 3 reales dentro de la
 # imagen final (sentinel-api:dev, sha256:bbe7b3dceefc, 1.92GB). Ejecutar ZAP contra un
