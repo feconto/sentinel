@@ -19,12 +19,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends git ca-certific
   && git clone --depth 1 https://github.com/sqlmapproject/sqlmap.git /opt/sqlmap
 
 # OWASP ZAP: a diferencia de Nuclei/Dalfox (binarios Go de archivo unico), ZAP es una
-# aplicacion Java completa. Se copia el directorio de instalacion entero (/zap en la
-# imagen oficial) junto con el JRE que la imagen ya trae, en vez de solo un binario.
-# PENDIENTE DE VERIFICAR: la ruta "/zap" es la documentada por el proyecto (los scripts
-# zap-baseline.py/zap-full-scan.py estan en el PATH del contenedor oficial), pero no se
-# confirmo todavia con `docker run` por falta de memoria en esta sesion (0.2 GB libres
-# al momento de este cambio). Confirmar antes de construir esta imagen.
+# aplicacion Java completa. Se copia el directorio de instalacion entero (/zap, ruta
+# verificada con `docker run` contra la imagen oficial: contiene zap-baseline.py,
+# zap-full-scan.py y zap-X.Y.jar). La imagen oficial usa OpenJDK 17 (confirmado con
+# `java -version`); por eso la imagen final instala openjdk-17-jre-headless, misma
+# version mayor, en vez de copiar el JRE de esta etapa.
 FROM ghcr.io/zaproxy/zaproxy:stable AS zap
 
 # La imagen oficial de Nuclei NO trae plantillas preempaquetadas: sin esto,
